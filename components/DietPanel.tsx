@@ -1,15 +1,18 @@
 
-import React, { useState, useRef, useEffect } from 'react';
-import { DietData, DietProfile, BodyLog, DietPlan, Recipe, GroceryItem, FoodEntry, SavedFood, DailyNutritionLog, NutritionData, MacroTargets, WorkoutData } from '../types';
+import React, { useState, useRef, useEffect, useMemo } from 'react';
+import { DietData, DietProfile, BodyLog, DietPlan, Recipe, GroceryItem, FoodEntry, SavedFood, DailyNutritionLog, NutritionData, MacroTargets, WorkoutData, RecipeIngredient } from '../types';
 import { geminiService } from '../services/geminiService';
-import { nutritionService, SearchFoodResult } from '../services/nutritionService';
-import { Html5Qrcode } from 'html5-qrcode';
+import { nutritionService, SearchFoodResult, parseServingGrams } from '../services/nutritionService';
+import { FIXED_MEALS } from '../data/fixedMeals';
+import { toSolverItem, solveRecipe, type SolverItem } from '../services/recipeSolver';
+import { Html5Qrcode, Html5QrcodeSupportedFormats } from 'html5-qrcode';
+import { localDateStr } from '../utils/date';
 import {
   X, ChevronDown, ChevronUp, Minus, Plus, ShoppingCart,
   TrendingUp, Utensils, Sparkles, Loader2, Check,
   Scale, Ruler, Target, Heart, BarChart3, RefreshCw,
   ClipboardList, ChevronRight, Search, ScanBarcode, Star,
-  Trash2, Flame, Zap, Camera, ChefHat
+  Trash2, Flame, Zap, Camera, ChefHat, Lock, Unlock
 } from 'lucide-react';
 
 interface DietPanelProps {
@@ -23,9 +26,78 @@ interface DietPanelProps {
 
 type Tab = 'profile' | 'plan' | 'cook' | 'logs' | 'nutrition';
 
+/** A macro counts as "hit" when it lands within ±5% of its target. */
+export const MACRO_TOLERANCE = 0.05;
+
+const toleranceRange = (target: number) => ({
+  min: Math.round(target * (1 - MACRO_TOLERANCE)),
+  max: Math.round(target * (1 + MACRO_TOLERANCE)),
+});
+
+/** Derive the ±5% macro target ranges from a diet plan. Single source of truth. */
+const targetsFromPlan = (plan: DietPlan | null): MacroTargets | null => plan ? {
+  calories: toleranceRange(plan.totalCalories),
+  protein: toleranceRange(plan.totalProtein),
+  carbs: toleranceRange(plan.totalCarbs),
+  fat: toleranceRange(plan.totalFat),
+} : null;
+
+/**
+ * Carb-cycling target band. Unlike targetsFromPlan (a symmetric ±5% on every
+ * macro), this treats PROTEIN as a floor — hitting or exceeding it still counts
+ * as a macro hit (蛋白質多吃不扣分) — while carbs/fat get a wider ±15% window so
+ * the high-vs-low-carb day still leaves room to hit. Calories stay tight (±5%)
+ * because the whole point of the cycle is a fixed daily total.
+ */
+const carbCycleTargets = (cal: number, protein: number, carbs: number, fat: number): MacroTargets => ({
+  calories: { min: Math.round(cal * 0.95), max: Math.round(cal * 1.05) },
+  protein:  { min: protein, max: 9999 },
+  carbs:    { min: Math.round(carbs * 0.85), max: Math.round(carbs * 1.15) },
+  fat:      { min: Math.round(fat * 0.85), max: Math.round(fat * 1.15) },
+});
+
+/** Carb cycling is "on" when the plan carries a rest-day (low-carb) variant. */
+const isCarbCycling = (plan: DietPlan | null): boolean => !!plan?.restDayPlan;
+
+/**
+ * The single resolver for "what macro band must today hit". Used by both the
+ * render display AND the compliance/buff handlers so they never diverge.
+ *  · Carb cycling on → day-type band (training=high-carb plan, rest=low-carb
+ *    restDayPlan), protein as a floor.
+ *  · Off → manual override, else the plan's ±5% band.
+ */
+const resolveTargets = (
+  plan: DietPlan | null,
+  manual: MacroTargets | null,
+  dayMode: 'training' | 'rest',
+): MacroTargets | null => {
+  if (plan && isCarbCycling(plan)) {
+    const dp = dayMode === 'rest' ? plan.restDayPlan! : plan;
+    return carbCycleTargets(dp.totalCalories, dp.totalProtein, dp.totalCarbs, dp.totalFat);
+  }
+  return manual || targetsFromPlan(plan);
+};
+
+/**
+ * Grams the saved food's macros actually refer to. Legacy entries have no
+ * referenceGrams, so fall back to parsing servingSize ("150g"). Undefined means
+ * the food isn't measured in grams at all ("1 serving") and must be scaled by
+ * portions instead — assuming 100g unconditionally silently rescaled every
+ * saved food that wasn't stored per 100g.
+ */
+const savedFoodReferenceGrams = (f: SavedFood): number | undefined =>
+  f.referenceGrams ?? parseServingGrams(f.servingSize);
+
+/** What the adjust-amount popup is currently editing. */
+type AdjustTarget = SearchFoodResult & {
+  barcode?: string;
+  /** Macros are per portion, not per gram — scale by servings instead. */
+  unitBased?: boolean;
+};
+
 export const DietPanel: React.FC<DietPanelProps> = ({ dietData, onSave, onClose, onNutritionBuff, onNutritionDebuff, workoutData }) => {
   const [isClosing, setIsClosing] = useState(false);
-  const [activeTab, setActiveTab] = useState<Tab>(dietData.profile ? 'plan' : 'profile');
+  const [activeTab, setActiveTab] = useState<Tab>('nutrition');
 
   const handleClose = () => {
     setIsClosing(true);
@@ -43,7 +115,23 @@ export const DietPanel: React.FC<DietPanelProps> = ({ dietData, onSave, onClose,
   const [bodyLogs, setBodyLogs] = useState<BodyLog[]>(dietData.bodyLogs || []);
   const [currentPlan, setCurrentPlan] = useState<DietPlan | null>(dietData.currentPlan || null);
   const [isGenerating, setIsGenerating] = useState(false);
-  const [dayMode, setDayMode] = useState<'training' | 'rest'>('training');
+  // 碳循環日型。優先用「這個日期已存的選擇」，否則看今天有沒有訓練紀錄自動判斷。
+  const todayDateStr = localDateStr();
+  /** 今天已經記錄過訓練？用來提醒日型可能選錯（課表沒有星期對應，無法完全自動判斷）。 */
+  const loggedWorkoutToday = workoutData?.sessions?.some(s => s.date === todayDateStr) ?? false;
+  const [dayMode, setDayMode] = useState<'training' | 'rest'>(
+    () => dietData.nutritionData?.dayTypes?.[todayDateStr] ?? 'training'
+  );
+  /** 記住今天選的日型（存進 Firebase），下次打開不會重置。 */
+  const changeDayMode = (mode: 'training' | 'rest') => {
+    setDayMode(mode);
+    const nd: NutritionData = {
+      ...nutritionData,
+      dayTypes: { ...(nutritionData.dayTypes ?? {}), [todayDateStr]: mode },
+    };
+    setNutritionData(nd);
+    saveAll(undefined, undefined, undefined, nd);
+  };
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [analysisResult, setAnalysisResult] = useState<{ analysis: string; suggestedChanges: string[] } | null>(null);
   const [expandedRecipe, setExpandedRecipe] = useState<string | null>(null);
@@ -66,12 +154,55 @@ export const DietPanel: React.FC<DietPanelProps> = ({ dietData, onSave, onClose,
     dailyLogs: [],
     macroTargets: null,
   });
+
+  // Keep local state in sync with props.dietData.nutritionData. Without this,
+  // if the panel mounts before Firebase finishes loading (dietData.nutritionData
+  // is undefined), local state stays empty forever — and the next saveAll()
+  // would write that emptiness back to Firebase, deleting real data.
+  useEffect(() => {
+    if (!dietData.nutritionData) return;
+    if (dietData.nutritionData === nutritionData) return; // same reference, skip
+    // Only adopt the parent's version if it has at least as many logs as ours
+    // (avoids a feedback loop: local edit -> onSave -> parent state update ->
+    // this effect would otherwise immediately overwrite our just-edited state).
+    const parentLogs = dietData.nutritionData.dailyLogs?.length ?? 0;
+    const localLogs = nutritionData.dailyLogs?.length ?? 0;
+    if (parentLogs >= localLogs) {
+      setNutritionData(dietData.nutritionData);
+    }
+  }, [dietData.nutritionData]);
+
+  // 父層資料載入後（首次 mount 時可能還沒到），採用這個日期已存的日型選擇。
+  useEffect(() => {
+    const stored = dietData.nutritionData?.dayTypes?.[todayDateStr];
+    if (stored && stored !== dayMode) setDayMode(stored);
+  }, [dietData.nutritionData?.dayTypes]);
+
+  // Same pattern for bodyLogs — if parent has more (or any), sync to local.
+  useEffect(() => {
+    if (!dietData.bodyLogs) return;
+    if (dietData.bodyLogs === bodyLogs) return;
+    const parentLen = dietData.bodyLogs.length;
+    const localLen = bodyLogs.length;
+    if (parentLen >= localLen) {
+      setBodyLogs(dietData.bodyLogs);
+    }
+  }, [dietData.bodyLogs]);
+
+  // Same for currentPlan — if parent has a plan and local doesn't, adopt parent's.
+  useEffect(() => {
+    if (!dietData.currentPlan) return;
+    if (dietData.currentPlan === currentPlan) return;
+    if (!currentPlan) {
+      setCurrentPlan(dietData.currentPlan);
+    }
+  }, [dietData.currentPlan]);
   const [barcodeInput, setBarcodeInput] = useState('');
   const [existingFoodSearchQuery, setExistingFoodSearchQuery] = useState('');
   const [foodSearchQuery, setFoodSearchQuery] = useState('');
   const [searchResults, setSearchResults] = useState<SearchFoodResult[]>([]);
   const [isSearching, setIsSearching] = useState(false);
-  const [adjustGramsItem, setAdjustGramsItem] = useState<SearchFoodResult | null>(null);
+  const [adjustGramsItem, setAdjustGramsItem] = useState<AdjustTarget | null>(null);
   const [adjustGramsInput, setAdjustGramsInput] = useState('100');
   const [isScanningBarcode, setIsScanningBarcode] = useState(false);
   const [showCameraScan, setShowCameraScan] = useState(false);
@@ -80,6 +211,9 @@ export const DietPanel: React.FC<DietPanelProps> = ({ dietData, onSave, onClose,
   const [showManualAdd, setShowManualAdd] = useState(false);
   const [showSavedFoods, setShowSavedFoods] = useState(false);
   const [showMacroSettings, setShowMacroSettings] = useState(false);
+  // 食譜計算機：從食物庫挑食材的選擇器
+  const [showIngredientPicker, setShowIngredientPicker] = useState(false);
+  const [ingredientSearch, setIngredientSearch] = useState('');
   const [showNutritionHistory, setShowNutritionHistory] = useState(false);
   const [showAIPhotoAdd, setShowAIPhotoAdd] = useState(false);
   const [aiPhotoData, setAIPhotoData] = useState<{ image: string | null; name: string; source: 'restaurant' | 'homemade' }>({ image: null, name: '', source: 'homemade' });
@@ -88,17 +222,12 @@ export const DietPanel: React.FC<DietPanelProps> = ({ dietData, onSave, onClose,
   const [manualFood, setManualFood] = useState({ name: '', calories: '', protein: '', carbs: '', fat: '', servingSize: '1 serving' });
   const defaultMacroForm = (): MacroTargets => {
     if (nutritionData.macroTargets) return nutritionData.macroTargets;
-    if (currentPlan) return {
-      calories: { min: Math.round(currentPlan.totalCalories * 0.95), max: Math.round(currentPlan.totalCalories * 1.05) },
-      protein: { min: Math.round(currentPlan.totalProtein * 0.9), max: Math.round(currentPlan.totalProtein * 1.1) },
-      carbs: { min: Math.round(currentPlan.totalCarbs * 0.85), max: Math.round(currentPlan.totalCarbs * 1.15) },
-      fat: { min: Math.round(currentPlan.totalFat * 0.85), max: Math.round(currentPlan.totalFat * 1.15) },
-    };
-    return { calories: { min: 1800, max: 2200 }, protein: { min: 120, max: 180 }, carbs: { min: 150, max: 300 }, fat: { min: 50, max: 80 } };
+    return targetsFromPlan(currentPlan)
+      ?? { calories: { min: 1900, max: 2100 }, protein: { min: 143, max: 158 }, carbs: { min: 214, max: 236 }, fat: { min: 62, max: 68 } };
   };
   const [macroForm, setMacroForm] = useState<MacroTargets>(defaultMacroForm());
 
-  const getTodayStr = () => new Date().toISOString().split('T')[0];
+  const getTodayStr = () => localDateStr();
   
   const getTodayLog = (): DailyNutritionLog => {
     const today = getTodayStr();
@@ -108,12 +237,36 @@ export const DietPanel: React.FC<DietPanelProps> = ({ dietData, onSave, onClose,
   };
 
   const saveAll = (p?: DietProfile | null, logs?: BodyLog[], plan?: DietPlan | null, nutData?: NutritionData) => {
+    const finalNut = nutData || nutritionData;
+    const finalBodyLogs = logs || bodyLogs;
+    const finalPlan = plan !== undefined ? plan : currentPlan;
+
+    // Stale-state protection — refuse to overwrite parent's real data with empty local state.
+    // (Same chain of defense applied for nutritionData.dailyLogs originally; bodyLogs and
+    //  currentPlan need the same protection or stale local init can wipe them.)
+    const localDailyLogs = finalNut?.dailyLogs?.length ?? 0;
+    const parentDailyLogs = dietData.nutritionData?.dailyLogs?.length ?? 0;
+    if (localDailyLogs === 0 && parentDailyLogs > 0) {
+      console.warn(`DietPanel.saveAll blocked: refusing to overwrite parent's ${parentDailyLogs} dailyLogs with empty local state.`);
+      return;
+    }
+    const localBodyLogs = finalBodyLogs?.length ?? 0;
+    const parentBodyLogs = dietData.bodyLogs?.length ?? 0;
+    if (localBodyLogs === 0 && parentBodyLogs > 0) {
+      console.warn(`DietPanel.saveAll blocked: refusing to overwrite parent's ${parentBodyLogs} bodyLogs with empty local state.`);
+      return;
+    }
+    if (finalPlan === null && dietData.currentPlan != null) {
+      console.warn(`DietPanel.saveAll blocked: refusing to overwrite parent's currentPlan with null.`);
+      return;
+    }
+
     onSave({
       profile: p !== undefined ? p : profile,
-      bodyLogs: logs || bodyLogs,
-      currentPlan: plan !== undefined ? plan : currentPlan,
+      bodyLogs: finalBodyLogs,
+      currentPlan: finalPlan,
       planHistory: dietData.planHistory || [],
-      nutritionData: nutData || nutritionData,
+      nutritionData: finalNut,
     });
   };
 
@@ -164,18 +317,17 @@ export const DietPanel: React.FC<DietPanelProps> = ({ dietData, onSave, onClose,
     todayLog.totalFat = todayLog.entries.reduce((s, e) => s + Math.round(e.fat * e.servings), 0);
     
     const wasHit = todayLog.macroHit;
-    const effectiveTargets = nutritionData.macroTargets || (currentPlan ? {
-      calories: { min: Math.round(currentPlan.totalCalories * 0.95), max: Math.round(currentPlan.totalCalories * 1.05) },
-      protein: { min: Math.round(currentPlan.totalProtein * 0.9), max: Math.round(currentPlan.totalProtein * 1.1) },
-      carbs: { min: Math.round(currentPlan.totalCarbs * 0.85), max: Math.round(currentPlan.totalCarbs * 1.15) },
-      fat: { min: Math.round(currentPlan.totalFat * 0.85), max: Math.round(currentPlan.totalFat * 1.15) },
-    } : null);
+    const effectiveTargets = resolveTargets(currentPlan, nutritionData.macroTargets, dayMode);
     todayLog.macroHit = checkMacroHit(todayLog, effectiveTargets);
     newLogs[todayIdx] = todayLog;
 
     let newSaved = [...nutritionData.savedFoods];
     if (saveToSaved) {
       const existingIdx = newSaved.findIndex(f => f.name.toLowerCase() === entry.name.toLowerCase());
+      // Record the gram basis these macros belong to, so re-adding this food
+      // later scales from its real amount instead of assuming 100g.
+      // (Firestore rejects undefined, so only spread the key when we have one.)
+      const refGrams = parseServingGrams(entry.servingSize);
       if (existingIdx === -1) {
         newSaved.push({
           id: Math.random().toString(36).substr(2, 9),
@@ -185,12 +337,20 @@ export const DietPanel: React.FC<DietPanelProps> = ({ dietData, onSave, onClose,
           carbs: entry.carbs,
           fat: entry.fat,
           servingSize: entry.servingSize || '1 serving',
-          barcode: entry.barcode,
+          ...(refGrams ? { referenceGrams: refGrams } : {}),
+          ...(entry.barcode ? { barcode: entry.barcode } : {}),
           timesUsed: 1,
           createdAt: Date.now(),
         });
       } else {
-        newSaved[existingIdx] = { ...newSaved[existingIdx], timesUsed: newSaved[existingIdx].timesUsed + 1 };
+        const prev = newSaved[existingIdx];
+        // Backfill referenceGrams on legacy entries saved before the field existed.
+        const known = prev.referenceGrams ?? parseServingGrams(prev.servingSize);
+        newSaved[existingIdx] = {
+          ...prev,
+          timesUsed: prev.timesUsed + 1,
+          ...(known ? { referenceGrams: known } : {}),
+        };
       }
     }
 
@@ -223,12 +383,7 @@ export const DietPanel: React.FC<DietPanelProps> = ({ dietData, onSave, onClose,
     todayLog.totalProtein = todayLog.entries.reduce((s, e) => s + Math.round(e.protein * e.servings), 0);
     todayLog.totalCarbs = todayLog.entries.reduce((s, e) => s + Math.round(e.carbs * e.servings), 0);
     todayLog.totalFat = todayLog.entries.reduce((s, e) => s + Math.round(e.fat * e.servings), 0);
-    const effectiveTargets2 = nutritionData.macroTargets || (currentPlan ? {
-      calories: { min: Math.round(currentPlan.totalCalories * 0.95), max: Math.round(currentPlan.totalCalories * 1.05) },
-      protein: { min: Math.round(currentPlan.totalProtein * 0.9), max: Math.round(currentPlan.totalProtein * 1.1) },
-      carbs: { min: Math.round(currentPlan.totalCarbs * 0.85), max: Math.round(currentPlan.totalCarbs * 1.15) },
-      fat: { min: Math.round(currentPlan.totalFat * 0.85), max: Math.round(currentPlan.totalFat * 1.15) },
-    } : null);
+    const effectiveTargets2 = resolveTargets(currentPlan, nutritionData.macroTargets, dayMode);
     todayLog.macroHit = checkMacroHit(todayLog, effectiveTargets2);
     newLogs[todayIdx] = todayLog;
 
@@ -242,56 +397,39 @@ export const DietPanel: React.FC<DietPanelProps> = ({ dietData, onSave, onClose,
     }
   };
 
-  // Barcode lookup
-  const handleBarcodeLookup = async () => {
-    if (!barcodeInput.trim()) return;
+  // Look up a barcode and open the amount popup. The macros come back per 100g,
+  // so pre-fill the package's declared serving when the product states one
+  // rather than silently logging a flat 100g.
+  const lookupBarcodeByCode = async (code: string) => {
     setIsScanningBarcode(true);
     try {
-      const result = await nutritionService.lookupBarcode(barcodeInput.trim());
+      const result = await nutritionService.lookupBarcode(code);
       if (result.found) {
-        addFoodEntry({
-          name: result.name,
-          calories: result.calories,
-          protein: result.protein,
-          carbs: result.carbs,
-          fat: result.fat,
-          servings: 1,
-          servingSize: result.servingSize,
-          source: 'barcode',
-          barcode: result.barcode,
-        }, true);
+        openAdjustGrams(
+          {
+            name: result.name,
+            calories: result.calories,
+            protein: result.protein,
+            carbs: result.carbs,
+            fat: result.fat,
+            servingSize: result.servingSize,
+            referenceGrams: result.referenceGrams || 100,
+            barcode: result.barcode,
+          },
+          result.servingGrams,
+        );
         setBarcodeInput('');
       } else {
-        alert('Product not found. Try searching by name instead.');
+        alert(`Barcode ${code} not found in the food database. Try searching by product name instead.`);
       }
     } finally {
       setIsScanningBarcode(false);
     }
   };
 
-  // Look up barcode by code string (used after camera scan)
-  const lookupBarcodeByCode = async (code: string) => {
-    setIsScanningBarcode(true);
-    try {
-      const result = await nutritionService.lookupBarcode(code);
-      if (result.found) {
-        addFoodEntry({
-          name: result.name,
-          calories: result.calories,
-          protein: result.protein,
-          carbs: result.carbs,
-          fat: result.fat,
-          servings: 1,
-          servingSize: result.servingSize,
-          source: 'barcode',
-          barcode: result.barcode,
-        }, true);
-      } else {
-        alert('Product not found. Try searching by name instead.');
-      }
-    } finally {
-      setIsScanningBarcode(false);
-    }
+  const handleBarcodeLookup = () => {
+    const code = barcodeInput.trim();
+    if (code) void lookupBarcodeByCode(code);
   };
 
   // Start/stop camera barcode scanner
@@ -320,12 +458,45 @@ export const DietPanel: React.FC<DietPanelProps> = ({ dietData, onSave, onClose,
     if (!showCameraScan) return;
     const el = document.getElementById('barcode-scanner-root');
     if (!el) return;
-    const scanner = new Html5Qrcode('barcode-scanner-root');
+    // Restricting the decoder to 1D product barcodes (plus QR) makes each frame
+    // far cheaper than trying every format, so more frames actually get decoded.
+    const scanner = new Html5Qrcode('barcode-scanner-root', {
+      formatsToSupport: [
+        Html5QrcodeSupportedFormats.EAN_13,
+        Html5QrcodeSupportedFormats.EAN_8,
+        Html5QrcodeSupportedFormats.UPC_A,
+        Html5QrcodeSupportedFormats.UPC_E,
+        Html5QrcodeSupportedFormats.UPC_EAN_EXTENSION,
+        Html5QrcodeSupportedFormats.CODE_128,
+        Html5QrcodeSupportedFormats.CODE_39,
+        Html5QrcodeSupportedFormats.ITF,
+        Html5QrcodeSupportedFormats.QR_CODE,
+      ],
+      // Native BarcodeDetector where available (Android Chrome) — dramatically
+      // better at 1D barcodes than the bundled ZXing fallback.
+      useBarCodeDetectorIfSupported: true,
+      experimentalFeatures: { useBarCodeDetectorIfSupported: true },
+      verbose: false,
+    });
     qrCodeScannerRef.current = scanner;
     const config = {
-      fps: 10,
-      qrbox: { width: 250, height: 150 },
-      aspectRatio: 1.0,
+      fps: 15,
+      // A product barcode is wide and short. The old 250x150 box with a 1:1
+      // aspect ratio cropped the camera to a square and cut off the ends of
+      // most barcodes, which is why scans kept failing.
+      qrbox: (viewW: number, viewH: number) => ({
+        width: Math.floor(viewW * 0.92),
+        height: Math.floor(Math.min(viewH * 0.5, viewW * 0.45)),
+      }),
+      // Ask for a high-res stream with continuous autofocus; the default
+      // resolution is often too low to resolve thin barcode bars.
+      videoConstraints: {
+        facingMode: 'environment',
+        width: { ideal: 1920 },
+        height: { ideal: 1080 },
+        // focusMode isn't in the TS DOM lib yet but is honoured by mobile Chrome.
+        advanced: [{ focusMode: 'continuous' } as any],
+      } as MediaTrackConstraints,
     };
     scanner.start(
       { facingMode: 'environment' },
@@ -372,31 +543,42 @@ export const DietPanel: React.FC<DietPanelProps> = ({ dietData, onSave, onClose,
     }
   };
 
-  // Open adjust-grams popup for an API search result
-  const openAdjustGrams = (item: SearchFoodResult) => {
+  // Open adjust-amount popup (API search result, saved food, or barcode hit)
+  const openAdjustGrams = (item: AdjustTarget, defaultAmount?: number) => {
     setAdjustGramsItem(item);
-    setAdjustGramsInput(String(item.referenceGrams ?? 100));
+    setAdjustGramsInput(String(defaultAmount ?? (item.unitBased ? 1 : (item.referenceGrams || 100))));
   };
   const closeAdjustGrams = () => {
     setAdjustGramsItem(null);
     setAdjustGramsInput('100');
   };
-  // Add from search with scaled grams (called from adjust-grams popup)
+  /** Base amount + entered amount for the popup, in grams or in portions. */
+  const adjustAmounts = (item: AdjustTarget, raw: string) => {
+    const base = item.unitBased ? 1 : (item.referenceGrams || 100);
+    const parsed = parseFloat(raw);
+    const entered = item.unitBased
+      ? Math.max(0.25, Number.isFinite(parsed) ? parsed : 1)
+      : Math.max(1, Math.round(Number.isFinite(parsed) ? parsed : base));
+    return { base, entered, mult: entered / base };
+  };
+  // Add from the popup with the chosen amount
   const addFromSearchWithGrams = () => {
     if (!adjustGramsItem) return;
-    const baseG = adjustGramsItem.referenceGrams ?? 100;
-    const enteredG = Math.max(1, Math.round(parseFloat(adjustGramsInput) || baseG));
-    const mult = enteredG / baseG;
+    const item = adjustGramsItem;
+    const { entered, mult } = adjustAmounts(item, adjustGramsInput);
+    // Gram-based foods fold the scale into the macros and record the real gram
+    // basis in servingSize, so re-adding them later scales from the right base.
+    // Portion-based foods keep per-portion macros and use the servings field.
     addFoodEntry({
-      name: adjustGramsItem.name,
-      calories: Math.round(adjustGramsItem.calories * mult * 10) / 10,
-      protein: Math.round(adjustGramsItem.protein * mult * 10) / 10,
-      carbs: Math.round(adjustGramsItem.carbs * mult * 10) / 10,
-      fat: Math.round(adjustGramsItem.fat * mult * 10) / 10,
-      servings: 1,
-      servingSize: `${enteredG}g`,
-      source: 'search',
-      barcode: (adjustGramsItem as any).barcode,
+      name: item.name,
+      calories: item.unitBased ? item.calories : Math.round(item.calories * mult * 10) / 10,
+      protein: item.unitBased ? item.protein : Math.round(item.protein * mult * 10) / 10,
+      carbs: item.unitBased ? item.carbs : Math.round(item.carbs * mult * 10) / 10,
+      fat: item.unitBased ? item.fat : Math.round(item.fat * mult * 10) / 10,
+      servings: item.unitBased ? entered : 1,
+      servingSize: item.unitBased ? (item.servingSize || '1 serving') : `${entered}g`,
+      source: item.barcode ? 'barcode' : 'search',
+      barcode: item.barcode,
     }, true);
     setSearchResults([]);
     setFoodSearchQuery('');
@@ -421,8 +603,9 @@ export const DietPanel: React.FC<DietPanelProps> = ({ dietData, onSave, onClose,
     setShowManualAdd(false);
   };
 
-  // Add from saved foods
+  // Add from saved foods — scale from the amount the food was actually saved at
   const addFromSaved = (saved: SavedFood) => {
+    const grams = savedFoodReferenceGrams(saved);
     openAdjustGrams({
       name: saved.name,
       calories: saved.calories,
@@ -430,7 +613,9 @@ export const DietPanel: React.FC<DietPanelProps> = ({ dietData, onSave, onClose,
       carbs: saved.carbs,
       fat: saved.fat,
       servingSize: saved.servingSize,
-      referenceGrams: 100, // Assume saved foods are stored per 100g or just use 100 as base
+      referenceGrams: grams ?? 100,
+      unitBased: grams === undefined,
+      barcode: saved.barcode,
     });
   };
 
@@ -503,7 +688,10 @@ export const DietPanel: React.FC<DietPanelProps> = ({ dietData, onSave, onClose,
   // Delete saved food
   const deleteSavedFood = (id: string) => {
     const newSaved = nutritionData.savedFoods.filter(f => f.id !== id);
-    const newNutData = { ...nutritionData, savedFoods: newSaved };
+    // Drop it from the recipe too — a ref to a deleted food would otherwise
+    // linger in storage forever as a dangling entry.
+    const newRefs = (nutritionData.recipeIngredients ?? []).filter(r => r.savedFoodId !== id);
+    const newNutData = { ...nutritionData, savedFoods: newSaved, recipeIngredients: newRefs };
     setNutritionData(newNutData);
     saveAll(undefined, undefined, undefined, newNutData);
   };
@@ -513,6 +701,16 @@ export const DietPanel: React.FC<DietPanelProps> = ({ dietData, onSave, onClose,
     const newNutData = { ...nutritionData, macroTargets: macroForm };
     setNutritionData(newNutData);
     saveAll(undefined, undefined, undefined, newNutData);
+    setShowMacroSettings(false);
+  };
+
+  // Drop the manual override so targets track the plan at ±5% again. Needed for
+  // anyone whose saved targets were prefilled from the old per-macro tolerances.
+  const handleResyncMacrosFromPlan = () => {
+    const newNutData = { ...nutritionData, macroTargets: null };
+    setNutritionData(newNutData);
+    saveAll(undefined, undefined, undefined, newNutData);
+    setMacroForm(targetsFromPlan(currentPlan) ?? macroForm);
     setShowMacroSettings(false);
   };
 
@@ -532,6 +730,9 @@ export const DietPanel: React.FC<DietPanelProps> = ({ dietData, onSave, onClose,
           bodyLogs,
           currentPlan: plan,
           planHistory: newHistory,
+          // 一定要帶上 nutritionData：漏掉會讓 App 的 dietData 失去所有飲食
+          // 紀錄，之後整個 session 的同步都被防呆守衛擋下（包括訓練存檔）。
+          nutritionData,
         });
       }
     } catch (err) {
@@ -559,6 +760,7 @@ export const DietPanel: React.FC<DietPanelProps> = ({ dietData, onSave, onClose,
           bodyLogs,
           currentPlan: result.newPlan,
           planHistory: newHistory,
+          nutritionData,
         });
       }
     } catch (err) {
@@ -573,7 +775,7 @@ export const DietPanel: React.FC<DietPanelProps> = ({ dietData, onSave, onClose,
     if (!logWeight) return;
     const newLog: BodyLog = {
       id: Math.random().toString(36).substr(2, 9),
-      date: new Date().toISOString().split('T')[0],
+      date: localDateStr(),
       weight: parseFloat(logWeight),
       bodyFat: logBodyFat ? parseFloat(logBodyFat) : undefined,
       muscleMass: logMuscleMass ? parseFloat(logMuscleMass) : undefined,
@@ -604,10 +806,10 @@ export const DietPanel: React.FC<DietPanelProps> = ({ dietData, onSave, onClose,
     if (dayMode === 'rest' && currentPlan.restDayPlan) {
       newPlan = {
         ...currentPlan,
-        restDayPlan: { ...currentPlan.restDayPlan, recipes: updateRecipes(currentPlan.restDayPlan.recipes) },
+        restDayPlan: { ...currentPlan.restDayPlan, recipes: updateRecipes(currentPlan.restDayPlan.recipes ?? []) },
       };
     } else {
-      newPlan = { ...currentPlan, recipes: updateRecipes(currentPlan.recipes) };
+      newPlan = { ...currentPlan, recipes: updateRecipes(currentPlan.recipes ?? []) };
     }
     setCurrentPlan(newPlan);
     saveAll(undefined, undefined, newPlan);
@@ -636,7 +838,7 @@ export const DietPanel: React.FC<DietPanelProps> = ({ dietData, onSave, onClose,
 
   const toggleGrocery = (idx: number) => {
     if (!currentPlan) return;
-    const newList = currentPlan.groceryList.map((item, i) => 
+    const newList = (currentPlan.groceryList ?? []).map((item, i) => 
       i === idx ? { ...item, checked: !item.checked } : item
     );
     const newPlan = { ...currentPlan, groceryList: newList };
@@ -650,19 +852,178 @@ export const DietPanel: React.FC<DietPanelProps> = ({ dietData, onSave, onClose,
 
   const todayLog = getTodayLog();
 
-  // Auto-derive macro targets from the current plan, allow manual override
-  const autoTargetsFromPlan: MacroTargets | null = currentPlan ? {
-    calories: { min: Math.round(currentPlan.totalCalories * 0.95), max: Math.round(currentPlan.totalCalories * 1.05) },
-    protein: { min: Math.round(currentPlan.totalProtein * 0.9), max: Math.round(currentPlan.totalProtein * 1.1) },
-    carbs: { min: Math.round(currentPlan.totalCarbs * 0.85), max: Math.round(currentPlan.totalCarbs * 1.15) },
-    fat: { min: Math.round(currentPlan.totalFat * 0.85), max: Math.round(currentPlan.totalFat * 1.15) },
-  } : null;
-  const targets = nutritionData.macroTargets || autoTargetsFromPlan;
+  // Macro targets resolution:
+  //  · Carb-cycling ON (plan has a restDayPlan): targets follow the selected
+  //    day-type — training day uses the high-carb plan totals, rest day uses
+  //    the low-carb restDayPlan totals. Protein is a floor (multiple 多吃不扣分).
+  //    A manual override is intentionally bypassed here so the two day-types
+  //    stay distinct.
+  //  · Carb-cycling OFF: original behaviour — manual override, else plan ±5%.
+  const carbCycling = isCarbCycling(currentPlan);
+  const restActive = carbCycling && dayMode === 'rest';
+  const targets: MacroTargets | null = resolveTargets(currentPlan, nutritionData.macroTargets, dayMode);
 
+  // ── Fixed-meal recipe: scale the two daily meals to today's macro point target
+  //    (day-type aware). Point target = the plan totals for carb cycling, else the
+  //    band midpoints (protein uses its floor). ───────────────────────────────
+  const dayPlanForMeals = restActive ? currentPlan?.restDayPlan : currentPlan;
+  const mealPointTarget =
+    carbCycling && dayPlanForMeals
+      ? { cal: dayPlanForMeals.totalCalories, p: dayPlanForMeals.totalProtein, c: dayPlanForMeals.totalCarbs, f: dayPlanForMeals.totalFat }
+      : targets
+        ? { cal: (targets.calories.min + targets.calories.max) / 2, p: targets.protein.min, c: (targets.carbs.min + targets.carbs.max) / 2, f: (targets.fat.min + targets.fat.max) / 2 }
+        : null;
+  // 從食物庫取出被選入食譜的食材，轉成求解項目。
+  const solverItems: SolverItem[] = useMemo(() => {
+    const refs = nutritionData.recipeIngredients ?? [];
+    return refs
+      .map(r => {
+        const food = nutritionData.savedFoods.find(sf => sf.id === r.savedFoodId);
+        return food ? toSolverItem(food, r.baseAmount, r.locked) : null;
+      })
+      .filter((x): x is SolverItem => x !== null);
+  }, [nutritionData.recipeIngredients, nutritionData.savedFoods]);
+
+  // 求解較重（座標下降），只在食材或當日目標改變時重算。
+  const targetKey = mealPointTarget
+    ? `${mealPointTarget.cal}|${mealPointTarget.p}|${mealPointTarget.c}|${mealPointTarget.f}`
+    : '';
+  const solvedRecipe = useMemo(
+    () => (mealPointTarget && solverItems.length > 0) ? solveRecipe(solverItems, mealPointTarget) : null,
+    [solverItems, targetKey]
+  );
+
+  const persistRecipe = (refs: RecipeIngredient[], foods?: SavedFood[]) => {
+    const nd: NutritionData = {
+      ...nutritionData,
+      recipeIngredients: refs,
+      ...(foods ? { savedFoods: foods } : {}),
+    };
+    setNutritionData(nd);
+    saveAll(undefined, undefined, undefined, nd);
+  };
+
+  const addRecipeIngredient = (food: SavedFood) => {
+    const refs = nutritionData.recipeIngredients ?? [];
+    if (refs.some(r => r.savedFoodId === food.id)) return;
+    persistRecipe([...refs, { savedFoodId: food.id, baseAmount: toSolverItem(food).base }]);
+  };
+
+  const removeRecipeIngredient = (id: string) => {
+    persistRecipe((nutritionData.recipeIngredients ?? []).filter(r => r.savedFoodId !== id));
+  };
+
+  /**
+   * 切換鎖定。上鎖時把份量固定在「目前解出的量」，之後求解器不再動它，
+   * 改由其餘食材去補足當日目標；解鎖則恢復自由縮放。
+   */
+  const toggleRecipeLock = (id: string, solvedAmount: number) => {
+    persistRecipe((nutritionData.recipeIngredients ?? []).map(r =>
+      r.savedFoodId === id
+        ? (r.locked
+            ? { savedFoodId: r.savedFoodId, baseAmount: r.baseAmount }
+            : { ...r, locked: true, baseAmount: solvedAmount > 0 ? solvedAmount : r.baseAmount })
+        : r
+    ));
+  };
+
+  /**
+   * 一鍵把解出來的食譜記進今天的紀錄。帶 fromRecipe 標記，所以重複按只會
+   * 「取代」上一次記錄的食譜（改完份量再按一次即可更新），不會重複累加。
+   */
+  const logRecipeToday = () => {
+    if (!solvedRecipe) return;
+    const entries: FoodEntry[] = [];
+    solvedRecipe.items.forEach((it, i) => {
+      const amt = solvedRecipe.amounts[i];
+      if (!amt || amt <= 0) return;
+      entries.push({
+        id: Math.random().toString(36).substr(2, 9),
+        timestamp: Date.now(),
+        name: it.name,
+        calories: Math.round(it.perUnit.cal * amt),
+        protein: Math.round(it.perUnit.p * amt),
+        carbs: Math.round(it.perUnit.c * amt),
+        fat: Math.round(it.perUnit.f * amt),
+        servings: 1,
+        servingSize: `${amt}${it.unit}`,
+        source: 'saved',
+        fromRecipe: true,
+      });
+    });
+    if (entries.length === 0) return;
+
+    const today = getTodayStr();
+    const newLogs = [...nutritionData.dailyLogs];
+    let idx = newLogs.findIndex(l => l.date === today);
+    if (idx === -1) {
+      newLogs.unshift({ date: today, entries: [], totalCalories: 0, totalProtein: 0, totalCarbs: 0, totalFat: 0, macroHit: false });
+      idx = 0;
+    }
+    const log = { ...newLogs[idx] };
+    const manualEntries = log.entries.filter(e => !e.fromRecipe);
+    const replaced = log.entries.length - manualEntries.length;
+    if (replaced > 0 && !window.confirm(`今天已記錄過食譜（${replaced} 項）。要用目前的份量取代嗎？
+（手動記錄的食物會保留）`)) return;
+
+    log.entries = [...manualEntries, ...entries];
+    log.totalCalories = log.entries.reduce((s2, e) => s2 + Math.round(e.calories * e.servings), 0);
+    log.totalProtein = log.entries.reduce((s2, e) => s2 + Math.round(e.protein * e.servings), 0);
+    log.totalCarbs = log.entries.reduce((s2, e) => s2 + Math.round(e.carbs * e.servings), 0);
+    log.totalFat = log.entries.reduce((s2, e) => s2 + Math.round(e.fat * e.servings), 0);
+
+    const wasHit = newLogs[idx].macroHit;
+    const effTargets = resolveTargets(currentPlan, nutritionData.macroTargets, dayMode);
+    log.macroHit = checkMacroHit(log, effTargets);
+    newLogs[idx] = log;
+
+    const nd: NutritionData = { ...nutritionData, dailyLogs: newLogs };
+    setNutritionData(nd);
+    saveAll(undefined, undefined, undefined, nd);
+
+    if (!wasHit && log.macroHit && onNutritionBuff) onNutritionBuff();
+    if (wasHit && !log.macroHit && checkMacroExceeded(log, effTargets) && onNutritionDebuff) onNutritionDebuff();
+  };
+
+  /** 直接輸入鎖定份量。 */
+  const setLockedAmount = (id: string, amount: number) => {
+    if (!Number.isFinite(amount) || amount < 0) return;
+    persistRecipe((nutritionData.recipeIngredients ?? []).map(r =>
+      r.savedFoodId === id ? { ...r, locked: true, baseAmount: amount } : r
+    ));
+  };
+
+  /**
+   * 一鍵把固定兩餐的食材建進食物庫並選入食譜。依名稱去重（花生醬在兩餐都有），
+   * 已存在的食材沿用食物庫既有那筆，不重複建立。
+   */
+  const seedRecipeFromFixedMeals = () => {
+    const foods = [...nutritionData.savedFoods];
+    const refs = [...(nutritionData.recipeIngredients ?? [])];
+    for (const meal of FIXED_MEALS) {
+      for (const ing of meal.ingredients) {
+        let existing = foods.find(f => f.name === ing.name);
+        if (!existing) {
+          existing = {
+            id: `sf-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            name: ing.name,
+            calories: ing.kcal100, protein: ing.p100, carbs: ing.c100, fat: ing.f100,
+            servingSize: '100g', referenceGrams: 100,
+            timesUsed: 0, createdAt: Date.now(),
+          };
+          foods.push(existing);
+        }
+        if (!refs.some(r => r.savedFoodId === existing!.id)) {
+          refs.push({ savedFoodId: existing.id, baseAmount: ing.grams });
+        }
+      }
+    }
+    persistRecipe(refs, foods);
+  };
+
+  // PROFILE / PLAN / COOK 目前用不到，僅從分頁列隱藏（內容與資料保留，
+  // 之後要恢復把它們加回這個陣列即可）。
   const tabs: { key: Tab; label: string; icon: React.ReactNode }[] = [
-    { key: 'profile', label: 'PROFILE', icon: <Target size={14} /> },
-    { key: 'plan', label: 'PLAN', icon: <Utensils size={14} /> },
-    { key: 'cook', label: 'COOK', icon: <ChefHat size={14} /> },
     { key: 'nutrition', label: 'MACROS', icon: <Flame size={14} /> },
     { key: 'logs', label: 'BODY LOG', icon: <BarChart3 size={14} /> },
   ];
@@ -894,7 +1255,7 @@ export const DietPanel: React.FC<DietPanelProps> = ({ dietData, onSave, onClose,
 
                 {/* Recipes */}
                 {(['breakfast', 'lunch', 'dinner', 'snack'] as const).map(mealType => {
-                  const meals = activePlan.recipes.filter(r => r.mealType === mealType);
+                  const meals = (activePlan.recipes ?? []).filter(r => r.mealType === mealType);
                   if (meals.length === 0) return null;
                   return (
                     <div key={mealType} className="space-y-2">
@@ -1171,61 +1532,91 @@ export const DietPanel: React.FC<DietPanelProps> = ({ dietData, onSave, onClose,
               <div className="bg-slate-900/60 border border-white/10 rounded-2xl p-4">
                 <div className="flex items-center justify-between mb-1">
                   <h3 className="font-game text-base text-amber-400 flex items-center gap-1.5"><Flame size={16} /> TODAY'S MACROS</h3>
-                  <button onClick={() => { setMacroForm(targets); setShowMacroSettings(true); }} className="text-xs text-slate-400 hover:text-white font-game">EDIT</button>
+                  {!carbCycling && (
+                    <button onClick={() => { setMacroForm(targets); setShowMacroSettings(true); }} className="text-xs text-slate-400 hover:text-white font-game">EDIT</button>
+                  )}
                 </div>
-                {!nutritionData.macroTargets && currentPlan && (
+
+                {/* Carb-cycling day-type switch — drives which macro band today must hit. */}
+                {carbCycling && (
+                  <div className="mb-3">
+                    <div className="flex gap-1.5">
+                      <button
+                        onClick={() => changeDayMode('training')}
+                        className={`flex-1 text-xs font-game py-1.5 rounded-lg border transition-all ${
+                          dayMode === 'training'
+                            ? 'bg-blue-500/20 border-blue-500/40 text-blue-300'
+                            : 'bg-slate-800/40 border-white/10 text-slate-400'
+                        }`}
+                      >訓練日 · 高碳</button>
+                      <button
+                        onClick={() => changeDayMode('rest')}
+                        className={`flex-1 text-xs font-game py-1.5 rounded-lg border transition-all ${
+                          dayMode === 'rest'
+                            ? 'bg-amber-500/20 border-amber-500/40 text-amber-300'
+                            : 'bg-slate-800/40 border-white/10 text-slate-400'
+                        }`}
+                      >休息日 · 低碳</button>
+                    </div>
+                    <div className="text-[11px] text-slate-400 mt-1.5 flex items-center gap-1">
+                      <Utensils size={11} /> 碳循環 · 全日 {restActive ? currentPlan!.restDayPlan!.totalCalories : currentPlan!.totalCalories} kcal，蛋白質 {restActive ? currentPlan!.restDayPlan!.totalProtein : currentPlan!.totalProtein}g 為下限（多吃不扣分）
+                    </div>
+                    {loggedWorkoutToday && restActive && (
+                      <div className="text-[11px] text-amber-300/90 bg-amber-500/5 border border-amber-500/20 rounded-lg px-2 py-1 mt-1.5">
+                        ⚠️ 今天已有訓練紀錄，確定要用休息日（低碳）嗎？
+                      </div>
+                    )}
+                    <div className="text-[10px] text-slate-600 mt-1">已記住今天的選擇，下次打開不會重置。</div>
+                  </div>
+                )}
+                {!carbCycling && !nutritionData.macroTargets && currentPlan && (
                   <div className="text-xs text-slate-400 mb-3 flex items-center gap-1">
                     <Utensils size={12} /> Auto-synced from diet plan ({currentPlan.totalCalories} kcal target, ±5%)
                   </div>
                 )}
-                {nutritionData.macroTargets && (
+                {!carbCycling && nutritionData.macroTargets && (
                   <div className="text-xs text-slate-400 mb-3">Custom targets (manually set)</div>
                 )}
 
-                {/* Macro Cards */}
-                <div className="grid grid-cols-4 gap-2 mb-4">
-                  {([
-                    { label: 'KCAL', current: todayLog.totalCalories, target: Math.round((targets.calories.min + targets.calories.max) / 2), color: 'text-orange-400', bg: 'bg-orange-500/10' },
-                    { label: 'PROTEIN', current: todayLog.totalProtein, target: Math.round((targets.protein.min + targets.protein.max) / 2), color: 'text-red-400', bg: 'bg-red-500/10', unit: 'g' },
-                    { label: 'CARBS', current: todayLog.totalCarbs, target: Math.round((targets.carbs.min + targets.carbs.max) / 2), color: 'text-blue-400', bg: 'bg-blue-500/10', unit: 'g' },
-                    { label: 'FAT', current: todayLog.totalFat, target: Math.round((targets.fat.min + targets.fat.max) / 2), color: 'text-yellow-400', bg: 'bg-yellow-500/10', unit: 'g' },
-                  ] as const).map(m => {
-                    const hitPct = m.target > 0 ? Math.round((m.current / m.target) * 100) : 0;
-                    return (
-                      <div key={m.label} className={`${m.bg} rounded-xl p-2.5 text-center border border-white/5`}>
-                        <div className={`text-lg font-bold ${m.color}`}>{hitPct}%</div>
-                        <div className="text-xs text-slate-300 font-bold">{m.current}{m.unit || ''}</div>
-                        <div className="text-[10px] text-slate-500">/ {m.target}{m.unit || ''}</div>
-                        <div className={`text-[10px] font-game ${m.color}`}>{m.label}</div>
-                      </div>
-                    );
-                  })}
-                </div>
-
-                {/* Progress bars */}
+                {/* One indicator per macro: a bar with the ±5% target band shaded. */}
                 <div className="space-y-3">
                   {([
-                    { label: 'CALORIES', current: todayLog.totalCalories, min: targets.calories.min, max: targets.calories.max, color: 'bg-orange-500', text: 'text-orange-400' },
+                    { label: 'CALORIES', current: todayLog.totalCalories, min: targets.calories.min, max: targets.calories.max, color: 'bg-orange-500', text: 'text-orange-400', unit: '' },
                     { label: 'PROTEIN', current: todayLog.totalProtein, min: targets.protein.min, max: targets.protein.max, color: 'bg-red-500', text: 'text-red-400', unit: 'g' },
                     { label: 'CARBS', current: todayLog.totalCarbs, min: targets.carbs.min, max: targets.carbs.max, color: 'bg-blue-500', text: 'text-blue-400', unit: 'g' },
                     { label: 'FAT', current: todayLog.totalFat, min: targets.fat.min, max: targets.fat.max, color: 'bg-yellow-500', text: 'text-yellow-400', unit: 'g' },
                   ] as const).map(macro => {
-                    const pct = Math.min(100, (macro.current / macro.max) * 100);
-                    const inRange = macro.current >= macro.min && macro.current <= macro.max;
-                    const over = macro.current > macro.max;
+                    // A sentinel max (protein floor: "hit min, no upper limit") — show
+                    // it as a ≥floor goal rather than an off-scale ±band.
+                    const isFloor = macro.max >= 5000;
+                    const target = isFloor ? macro.min : Math.round((macro.min + macro.max) / 2);
+                    const hitPct = target > 0 ? Math.round((macro.current / target) * 100) : 0;
+                    const inRange = isFloor ? macro.current >= macro.min : (macro.current >= macro.min && macro.current <= macro.max);
+                    const over = isFloor ? false : macro.current > macro.max;
+                    // Scale the axis past the max so an overshoot is still readable
+                    // and the narrow ±5% band doesn't sit flush against the end.
+                    // For a floor, anchor the axis on the floor value instead.
+                    const axisMax = isFloor ? macro.min * 1.6 : (macro.max > 0 ? macro.max * 1.25 : 1);
+                    const bandLeft = (macro.min / axisMax) * 100;
+                    const bandWidth = isFloor ? (100 - bandLeft) : (((macro.max - macro.min) / axisMax) * 100);
+                    const pct = Math.min(100, (macro.current / axisMax) * 100);
                     return (
                       <div key={macro.label}>
-                        <div className="flex items-center justify-between mb-1">
+                        <div className="flex items-baseline justify-between mb-1">
                           <span className={`text-xs font-game ${macro.text}`}>{macro.label}</span>
                           <span className={`text-xs font-bold ${inRange ? 'text-emerald-400' : over ? 'text-red-400' : 'text-slate-300'}`}>
-                            {macro.current}{macro.unit || ''} / {macro.min}–{macro.max}{macro.unit || ''}
+                            {macro.current}{macro.unit || ''} / {isFloor ? '≥' : ''}{target}{macro.unit || ''}
+                            <span className="text-slate-500 font-normal"> · {hitPct}%</span>
                             {inRange && ' ✓'}
                           </span>
                         </div>
                         <div className="h-3 bg-slate-800 rounded-full overflow-hidden relative">
-                          {/* Min marker */}
-                          <div className="absolute top-0 bottom-0 w-0.5 bg-emerald-500/60 z-10" style={{ left: `${(macro.min / macro.max) * 100}%` }} />
-                          <div className={`h-full rounded-full transition-all ${inRange ? 'bg-emerald-500' : over ? 'bg-red-500' : macro.color}`} style={{ width: `${pct}%` }} />
+                          {/* target band (or ≥floor region) */}
+                          <div
+                            className="absolute top-0 bottom-0 bg-emerald-500/25 border-x border-emerald-500/50"
+                            style={{ left: `${bandLeft}%`, width: `${bandWidth}%` }}
+                          />
+                          <div className={`h-full rounded-full transition-all relative ${inRange ? 'bg-emerald-500' : over ? 'bg-red-500' : macro.color}`} style={{ width: `${pct}%` }} />
                         </div>
                       </div>
                     );
@@ -1257,6 +1648,129 @@ export const DietPanel: React.FC<DietPanelProps> = ({ dietData, onSave, onClose,
                 </button>
               </div>
             )}
+
+            {/* ===== 食譜計算機（從食物庫挑食材，解出當日克數） ===== */}
+            <div className="bg-slate-900/60 border border-emerald-500/20 rounded-2xl p-4 space-y-3">
+              <div className="flex items-center justify-between">
+                <h3 className="font-game text-base text-emerald-300 flex items-center gap-1.5"><Utensils size={16} /> 食譜計算機</h3>
+                <span className="text-[11px] px-1.5 py-0.5 rounded bg-slate-700/50 text-slate-300">
+                  {restActive ? '休息日 · 低碳' : carbCycling ? '訓練日 · 高碳' : '今日目標'}
+                </span>
+              </div>
+
+              {!mealPointTarget ? (
+                <p className="text-xs text-slate-500 italic py-2">尚無當日巨量目標 —— 先設定飲食計畫或手動目標。</p>
+              ) : solverItems.length === 0 ? (
+                <div className="space-y-2 py-1">
+                  <p className="text-xs text-slate-400 leading-relaxed">
+                    從食物庫挑食材加入食譜，系統會依當日目標解出每樣該吃幾克。
+                  </p>
+                  <div className="flex gap-1.5">
+                    <button
+                      onClick={() => setShowIngredientPicker(true)}
+                      className="flex-1 text-xs font-game py-2 rounded-lg bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 hover:bg-emerald-500/25 transition-all flex items-center justify-center gap-1"
+                    ><Plus size={12} /> 從食物庫加入</button>
+                    <button
+                      onClick={seedRecipeFromFixedMeals}
+                      className="flex-1 text-xs font-game py-2 rounded-lg bg-violet-500/15 border border-violet-500/30 text-violet-300 hover:bg-violet-500/25 transition-all"
+                      title="把乳清MIX + 雞胸肉燉菜的食材一次建進食物庫並選入"
+                    >載入我的固定兩餐</button>
+                  </div>
+                </div>
+              ) : solvedRecipe && (
+                <>
+                  <div className="text-[11px] text-slate-400">
+                    目標 {Math.round(solvedRecipe.target.cal)} kcal · P{Math.round(solvedRecipe.target.p)} / C{Math.round(solvedRecipe.target.c)} / F{Math.round(solvedRecipe.target.f)}
+                  </div>
+
+                  {/* 解出的每樣食材份量 */}
+                  <div className="space-y-1">
+                    {solvedRecipe.items.map((it, i) => {
+                      const amt = solvedRecipe.amounts[i];
+                      const m = it.perUnit;
+                      return (
+                        <div key={it.id} className={`flex items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 border ${
+                          it.locked ? 'bg-amber-500/5 border-amber-500/30' : 'bg-slate-800/40 border-transparent'
+                        }`}>
+                          <div className="min-w-0 flex-1">
+                            <div className="text-sm text-white truncate flex items-center gap-1">
+                              {it.locked && <Lock size={11} className="text-amber-400 shrink-0" />}
+                              {it.name}
+                            </div>
+                            <div className="text-[10px] text-slate-500 tabular-nums">
+                              {Math.round(m.cal * amt)}kcal · P{Math.round(m.p * amt)} C{Math.round(m.c * amt)} F{Math.round(m.f * amt)}
+                            </div>
+                          </div>
+
+                          {it.locked ? (
+                            <input
+                              type="number"
+                              value={amt}
+                              min={0}
+                              onChange={e => setLockedAmount(it.id, parseFloat(e.target.value))}
+                              onFocus={e => e.currentTarget.select()}
+                              className="w-16 bg-slate-900 border border-amber-500/40 rounded-lg px-1.5 py-1 text-right text-base font-bold text-amber-300 tabular-nums focus:outline-none focus:border-amber-400 shrink-0"
+                            />
+                          ) : (
+                            <span className="text-base font-bold text-emerald-300 tabular-nums shrink-0">{amt}</span>
+                          )}
+                          <span className="text-xs text-slate-500 shrink-0 -ml-1">{it.unit}</span>
+
+                          <button
+                            onClick={() => toggleRecipeLock(it.id, amt)}
+                            className={`shrink-0 transition-colors ${it.locked ? 'text-amber-400 hover:text-amber-300' : 'text-slate-600 hover:text-amber-400'}`}
+                            title={it.locked ? '解鎖 — 交回系統自動計算' : '鎖定這個份量 — 由其他食材去補足目標'}
+                          >{it.locked ? <Lock size={14} /> : <Unlock size={14} />}</button>
+                          <button
+                            onClick={() => removeRecipeIngredient(it.id)}
+                            className="text-slate-600 hover:text-red-400 shrink-0"
+                            title="從食譜移除"
+                          ><Trash2 size={14} /></button>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  {/* 合計 vs 目標 */}
+                  <div className="grid grid-cols-4 gap-1.5 text-center">
+                    {([
+                      { label: 'KCAL', val: solvedRecipe.total.cal, tgt: solvedRecipe.target.cal, floor: false },
+                      { label: 'P', val: solvedRecipe.total.p, tgt: solvedRecipe.target.p, floor: true },
+                      { label: 'C', val: solvedRecipe.total.c, tgt: solvedRecipe.target.c, floor: false },
+                      { label: 'F', val: solvedRecipe.total.f, tgt: solvedRecipe.target.f, floor: false },
+                    ] as const).map(m => {
+                      const dev = m.tgt > 0 ? (m.val - m.tgt) / m.tgt : 0;
+                      const ok = m.floor ? m.val >= m.tgt * 0.98 : Math.abs(dev) <= 0.1;
+                      const color = ok ? 'text-emerald-400' : Math.abs(dev) <= 0.2 ? 'text-amber-400' : 'text-rose-400';
+                      return (
+                        <div key={m.label} className="bg-slate-800/40 rounded-lg py-1.5">
+                          <div className="text-[10px] text-slate-500 font-game">{m.label}</div>
+                          <div className={`text-sm font-bold ${color}`}>{Math.round(m.val)}</div>
+                          <div className="text-[10px] text-slate-600">/ {Math.round(m.tgt)}</div>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  <div className="flex gap-1.5">
+                    <button
+                      onClick={() => setShowIngredientPicker(true)}
+                      className="flex-1 text-xs font-game py-2 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 hover:bg-emerald-500/20 transition-all flex items-center justify-center gap-1"
+                    ><Plus size={12} /> 加入食材</button>
+                    <button
+                      onClick={logRecipeToday}
+                      className="flex-[1.4] text-xs font-game py-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-black font-bold transition-all flex items-center justify-center gap-1"
+                      title="把上面的份量一次記進今天的營養紀錄"
+                    ><Check size={13} /> 一鍵記錄今日食譜</button>
+                  </div>
+
+                  <div className="text-[10px] text-slate-600 leading-snug">
+                    ※ 點 🔓 可鎖定某樣的克數（例如「今天就是要吃 300g 雞胸」），系統只調整其餘食材去補足當日目標。
+                    食材數多於 4 樣時解不唯一，系統取最接近你原本份量的那組。
+                  </div>
+                </>
+              )}
+            </div>
 
             {/* Food Input Methods */}
             <div className="space-y-2">
@@ -1412,25 +1926,31 @@ export const DietPanel: React.FC<DietPanelProps> = ({ dietData, onSave, onClose,
                       <button onClick={closeAdjustGrams} className="text-slate-500 hover:text-white"><X size={18} /></button>
                     </div>
                     <p className="text-white font-bold mb-2 truncate">{adjustGramsItem.name}</p>
-                    <p className="text-xs text-slate-400 mb-3">Per {adjustGramsItem.referenceGrams ?? 100}g: {adjustGramsItem.calories} kcal | P:{adjustGramsItem.protein}g C:{adjustGramsItem.carbs}g F:{adjustGramsItem.fat}g</p>
-                    <label className="block text-xs text-slate-400 mb-1">Amount (grams)</label>
+                    <p className="text-xs text-slate-400 mb-3">
+                      Per {adjustGramsItem.unitBased ? (adjustGramsItem.servingSize || '1 serving') : `${adjustGramsItem.referenceGrams || 100}g`}:
+                      {' '}{adjustGramsItem.calories} kcal | P:{adjustGramsItem.protein}g C:{adjustGramsItem.carbs}g F:{adjustGramsItem.fat}g
+                    </p>
+                    <label className="block text-xs text-slate-400 mb-1">
+                      {adjustGramsItem.unitBased ? `Amount (x ${adjustGramsItem.servingSize || 'serving'})` : 'Amount (grams)'}
+                    </label>
                     <input
                       type="number"
-                      min={1}
+                      min={adjustGramsItem.unitBased ? 0.25 : 1}
+                      step={adjustGramsItem.unitBased ? 0.25 : 1}
                       value={adjustGramsInput}
                       onChange={(e) => setAdjustGramsInput(e.target.value)}
                       className="w-full bg-slate-950 border border-white/10 rounded-lg px-3 py-2 text-white text-sm focus:outline-none focus:ring-1 ring-blue-500/50 mb-3"
                     />
                     {(() => {
-                      const baseG = adjustGramsItem.referenceGrams ?? 100;
-                      const enteredG = Math.max(1, parseFloat(adjustGramsInput) || baseG);
-                      const mult = enteredG / baseG;
-                      const cal = Math.round(adjustGramsItem.calories * mult * 10) / 10;
-                      const p = Math.round(adjustGramsItem.protein * mult * 10) / 10;
-                      const c = Math.round(adjustGramsItem.carbs * mult * 10) / 10;
-                      const f = Math.round(adjustGramsItem.fat * mult * 10) / 10;
+                      const { entered, mult } = adjustAmounts(adjustGramsItem, adjustGramsInput);
+                      const scale = (v: number) => Math.round(v * mult * 10) / 10;
+                      const amountLabel = adjustGramsItem.unitBased
+                        ? `${entered} x ${adjustGramsItem.servingSize || 'serving'}`
+                        : `${entered}g`;
                       return (
-                        <p className="text-xs text-emerald-400 mb-4">Preview: {enteredG}g → {cal} kcal | P:{p}g C:{c}g F:{f}g</p>
+                        <p className="text-xs text-emerald-400 mb-4">
+                          Preview: {amountLabel} → {scale(adjustGramsItem.calories)} kcal | P:{scale(adjustGramsItem.protein)}g C:{scale(adjustGramsItem.carbs)}g F:{scale(adjustGramsItem.fat)}g
+                        </p>
                       );
                     })()}
                     <div className="flex gap-2">
@@ -1660,11 +2180,120 @@ export const DietPanel: React.FC<DietPanelProps> = ({ dietData, onSave, onClose,
               )}
             </div>
 
+            {/* 食材選擇器 — 從食物庫挑食材加入食譜 */}
+            {showIngredientPicker && (
+              <div className="fixed inset-0 bg-black/70 z-[700] flex items-center justify-center p-4" onClick={() => setShowIngredientPicker(false)}>
+                <div className="bg-slate-900 border border-white/10 rounded-2xl p-5 w-full max-w-sm max-h-[80vh] flex flex-col" onClick={e => e.stopPropagation()}>
+                  <div className="flex items-center justify-between mb-3">
+                    <h3 className="font-game text-base text-emerald-300 flex items-center gap-1.5"><Utensils size={16} /> 從食物庫加入</h3>
+                    <button onClick={() => setShowIngredientPicker(false)} className="text-slate-500 hover:text-white"><X size={20} /></button>
+                  </div>
+
+                  <input
+                    type="text"
+                    value={ingredientSearch}
+                    onChange={e => setIngredientSearch(e.target.value)}
+                    placeholder="搜尋食材…"
+                    className="w-full bg-slate-800 border border-white/10 rounded-xl px-3 py-2 text-sm text-white placeholder-slate-600 focus:outline-none focus:border-emerald-500/40 mb-3"
+                  />
+
+                  {nutritionData.savedFoods.length === 0 ? (
+                    <div className="text-center py-6 space-y-3">
+                      <p className="text-sm text-slate-400">食物庫還沒有食材。</p>
+                      <button
+                        onClick={() => { seedRecipeFromFixedMeals(); setShowIngredientPicker(false); }}
+                        className="w-full text-xs font-game py-2 rounded-lg bg-violet-500/15 border border-violet-500/30 text-violet-300 hover:bg-violet-500/25 transition-all"
+                      >載入我的固定兩餐食材</button>
+                      <p className="text-[11px] text-slate-600">或用上方的條碼 / 搜尋 / 手動新增，存進食物庫後即可挑選。</p>
+                    </div>
+                  ) : (
+                    <div className="overflow-y-auto space-y-1.5 pr-1">
+                      {nutritionData.savedFoods
+                        .filter(f => f.name.toLowerCase().includes(ingredientSearch.toLowerCase()))
+                        .map(f => {
+                          const chosen = (nutritionData.recipeIngredients ?? []).some(r => r.savedFoodId === f.id);
+                          return (
+                            <button
+                              key={f.id}
+                              disabled={chosen}
+                              onClick={() => addRecipeIngredient(f)}
+                              className={`w-full text-left rounded-xl px-3 py-2 border transition-all ${
+                                chosen
+                                  ? 'bg-emerald-500/10 border-emerald-500/30 opacity-60 cursor-default'
+                                  : 'bg-slate-800/50 border-white/5 hover:border-emerald-500/40'
+                              }`}
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-sm text-white truncate">{f.name}</span>
+                                {chosen
+                                  ? <span className="text-[10px] text-emerald-400 shrink-0 font-game">已加入</span>
+                                  : <Plus size={14} className="text-slate-500 shrink-0" />}
+                              </div>
+                              <div className="text-[10px] text-slate-500 tabular-nums">
+                                {f.servingSize} · {Math.round(f.calories)}kcal P{Math.round(f.protein)} C{Math.round(f.carbs)} F{Math.round(f.fat)}
+                              </div>
+                            </button>
+                          );
+                        })}
+                    </div>
+                  )}
+
+                  {nutritionData.savedFoods.length > 0 && (
+                    <button
+                      onClick={seedRecipeFromFixedMeals}
+                      className="mt-3 w-full text-xs font-game py-2 rounded-lg bg-violet-500/10 border border-violet-500/30 text-violet-300 hover:bg-violet-500/20 transition-all shrink-0"
+                    >+ 載入我的固定兩餐食材</button>
+                  )}
+
+                  {/* 即時預覽：加入食材後份量會立刻重算，但彈窗蓋住卡片，
+                      所以在這裡直接顯示目前解出的合計，並提供離開按鈕。 */}
+                  {solvedRecipe && (
+                    <div className="mt-3 pt-3 border-t border-white/10 shrink-0 space-y-2">
+                      <div className="flex items-center justify-between text-[11px]">
+                        <span className="text-slate-400">食譜共 <span className="text-white font-bold">{solvedRecipe.items.length}</span> 樣 · 已自動重算</span>
+                      </div>
+                      <div className="grid grid-cols-4 gap-1 text-center">
+                        {([
+                          { label: 'KCAL', val: solvedRecipe.total.cal, tgt: solvedRecipe.target.cal, floor: false },
+                          { label: 'P', val: solvedRecipe.total.p, tgt: solvedRecipe.target.p, floor: true },
+                          { label: 'C', val: solvedRecipe.total.c, tgt: solvedRecipe.target.c, floor: false },
+                          { label: 'F', val: solvedRecipe.total.f, tgt: solvedRecipe.target.f, floor: false },
+                        ] as const).map(m => {
+                          const dev = m.tgt > 0 ? (m.val - m.tgt) / m.tgt : 0;
+                          const ok = m.floor ? m.val >= m.tgt * 0.98 : Math.abs(dev) <= 0.1;
+                          const color = ok ? 'text-emerald-400' : Math.abs(dev) <= 0.2 ? 'text-amber-400' : 'text-rose-400';
+                          return (
+                            <div key={m.label} className="bg-slate-800/50 rounded py-1">
+                              <div className="text-[9px] text-slate-500 font-game">{m.label}</div>
+                              <div className={`text-xs font-bold ${color}`}>{Math.round(m.val)}</div>
+                              <div className="text-[9px] text-slate-600">/{Math.round(m.tgt)}</div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                      <button
+                        onClick={() => setShowIngredientPicker(false)}
+                        className="w-full py-2 bg-emerald-500 hover:bg-emerald-400 text-black text-sm font-bold rounded-xl transition-all"
+                      >完成 · 查看每樣幾克</button>
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+
             {/* Macro Target Settings Modal */}
             {showMacroSettings && (
               <div className="bg-slate-900/80 border border-amber-500/30 rounded-2xl p-4 space-y-3">
                 <h3 className="font-game text-base text-amber-400">MACRO TARGETS (DAILY RANGE)</h3>
-                <p className="text-xs text-slate-400">Set min-max ranges. Hit all 4 within range to earn +25% XP buff for 12 hours.</p>
+                <p className="text-xs text-slate-400">Set min-max ranges. Hit all 4 within range to earn +25% XP buff for 12 hours. Auto-synced targets use ±5% of the plan.</p>
+                {currentPlan && nutritionData.macroTargets && (
+                  <button
+                    onClick={handleResyncMacrosFromPlan}
+                    className="w-full bg-slate-800 text-emerald-400 font-bold py-2 rounded-xl border border-emerald-500/30 text-xs hover:bg-slate-700 flex items-center justify-center gap-1.5"
+                  >
+                    <RefreshCw size={12} /> RESET TO PLAN (±5%)
+                  </button>
+                )}
                 {([
                   { key: 'calories' as const, label: 'Calories (kcal)', color: 'ring-orange-500/50' },
                   { key: 'protein' as const, label: 'Protein (g)', color: 'ring-red-500/50' },
@@ -1756,16 +2385,24 @@ export const DietPanel: React.FC<DietPanelProps> = ({ dietData, onSave, onClose,
             </div>
 
             {/* Body Data Mini Chart */}
-            {bodyLogs.length >= 2 && (
+            {bodyLogs.length >= 1 && (
               <div className="bg-slate-900/60 border border-white/10 rounded-2xl p-4">
-                <h3 className="font-game text-base text-emerald-400 mb-3">WEIGHT TREND</h3>
+                <div className="flex items-center justify-between mb-3">
+                  <h3 className="font-game text-base text-emerald-400">WEIGHT TREND</h3>
+                  <span className="text-xs text-slate-500">
+                    {bodyLogs.length === 1
+                      ? `1 筆紀錄 · ${bodyLogs[0].weight}kg`
+                      : `${bodyLogs.length} 筆 · 變化 ${(bodyLogs[0].weight - [...bodyLogs].reverse()[0].weight >= 0 ? '+' : '')}${(bodyLogs[0].weight - [...bodyLogs].reverse()[0].weight).toFixed(1)}kg`}
+                  </span>
+                </div>
                 <div className="h-24 flex items-end gap-1">
                   {[...bodyLogs].reverse().slice(-14).map((log, i, arr) => {
                     const weights = arr.map(l => l.weight);
-                    const min = Math.min(...weights) - 1;
-                    const max = Math.max(...weights) + 1;
+                    // For a single point, use a synthetic ±1kg range so the bar isn't max-height by default.
+                    const min = arr.length === 1 ? log.weight - 1 : Math.min(...weights) - 1;
+                    const max = arr.length === 1 ? log.weight + 1 : Math.max(...weights) + 1;
                     const range = max - min || 1;
-                    const height = ((log.weight - min) / range) * 100;
+                    const height = arr.length === 1 ? 50 : ((log.weight - min) / range) * 100;
                     return (
                       <div key={log.id} className="flex-1 flex flex-col items-center gap-1">
                         <div 
@@ -1785,6 +2422,11 @@ export const DietPanel: React.FC<DietPanelProps> = ({ dietData, onSave, onClose,
                     {bodyLogs[0]?.date.slice(5)}
                   </span>
                 </div>
+                {bodyLogs.length === 1 && (
+                  <p className="text-xs text-slate-500 mt-2 italic">
+                    第一筆紀錄。下次量測後會看到趨勢線。
+                  </p>
+                )}
               </div>
             )}
 

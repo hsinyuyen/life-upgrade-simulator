@@ -1,6 +1,14 @@
 
 import { GoogleGenAI, Type } from "@google/genai";
-import { Category, GeminiAnalysisResponse, EmergencyApprovalResponse, UserStats, DietProfile, BodyLog, DietPlan, Recipe, WorkoutSession, DietData, StoryState, StoryChapter, CharacterSkin, TrainingCycle, TrainingPhase, ExerciseType, E1RMEntry, BodyPart, TrainingProgram, ProgramDay, SavedExercise, PHASE_CONFIG, WeeklyReport, TrendSnapshot, WorkoutData, RecoveryScore, CardioSession } from "../types";
+import { localDateStr } from "../utils/date";
+import { Category, GeminiAnalysisResponse, EmergencyApprovalResponse, UserStats, DietProfile, BodyLog, DietPlan, Recipe, WorkoutSession, DietData, StoryState, StoryChapter, CharacterSkin, TrainingCycle, TrainingPhase, ExerciseType, E1RMEntry, BodyPart, TrainingProgram, ProgramDay, SavedExercise, PHASE_CONFIG, EXERCISE_TIER_CONFIG, WeeklyReport, TrendSnapshot, WorkoutData, RecoveryScore, CardioSession } from "../types";
+
+// Single source of truth for plan rep ranges. LLM-suggested values are overridden,
+// never trusted: tier => repRange is the canonical mapping (see types.ts and training.md).
+const repsForType = (exerciseType: ExerciseType): string => {
+  const [lo, hi] = EXERCISE_TIER_CONFIG[exerciseType].repRange;
+  return `${lo}-${hi}`;
+};
 
 export interface STAContext {
   cycle: TrainingCycle;
@@ -697,7 +705,10 @@ You are designing a complete mesocycle training program through conversation.
               "targetRPE": 8,
               "targetWeight": 80,
               "targetMuscles": ["chest", "shoulder"],
-              "notes": ""
+              "notes": "",
+              "tier": "core",
+              "supersetGroup": "",
+              "prescription": ""
             }
           ]
         }
@@ -711,12 +722,15 @@ CRITICAL RULES for the JSON:
 - "phase" must be one of: "Bulk", "Cut", "Recomp"
 - "exerciseType" must be one of: "Primary", "Secondary", "Isolation"
 - "targetMuscles" and "bodyParts" use: "chest", "back", "shoulder", "arm", "leg", "core", "cardio"
-- "targetReps" is a STRING like "4-6", "8-12", "12-15"
+- "targetReps" is DERIVED from "exerciseType" by the system (Primary => "4-6", Secondary => "8-12", Isolation => "12-15"). Emit a value matching the tier; mismatches are silently rewritten UNLESS the exercise has a non-empty "prescription" (then the coach's explicit "targetReps" is kept). To prescribe a different rep range without a full scheme, change "exerciseType", not "targetReps".
 - "targetWeight" is a number in kg (use null if unknown)
 - "volumeLevel" per week: "MEV", "MEV+1", "MEV+2", "MAV", "Deload"
 - ALWAYS include a deload week as the last week with "isDeload": true
 - Every week must have the same number of days (matching daysPerWeek)
 - Each exercise MUST have all fields: name, exerciseType, targetSets, targetReps, targetRPE, targetWeight, targetMuscles, notes
+- "tier" (optional): "core" | "standard" | "optional" — Adaptive Execution visibility. Omit or "" to auto-derive.
+- "supersetGroup" (optional): a short label like "A"/"B". Two or more CONSECUTIVE exercises sharing the same label are performed back-to-back as one SUPERSET (超級組). Leave "" for a normal standalone exercise.
+- "prescription" (optional): the exact per-set loading scheme for COMPOUND / DROP sets (復合組/遞減組), e.g. "45kg×8 → 30kg×10 ×2組". When set, "targetReps" may hold the coach's explicit reps (it will be kept, not tier-rewritten). Leave "" for straight sets.
 
 ${bodyStats}
 ${staSection}
@@ -767,16 +781,30 @@ ${workoutSummary}`;
         dayNumber: d.dayNumber ?? di + 1,
         label: d.label || `Day ${di + 1}`,
         bodyParts: d.bodyParts || [],
-        exercises: (d.exercises || []).map((e: any) => ({
-          name: e.name || 'Unknown',
-          exerciseType: (['Primary', 'Secondary', 'Isolation'].includes(e.exerciseType) ? e.exerciseType : 'Secondary') as ExerciseType,
-          targetSets: e.targetSets ?? e.sets ?? 3,
-          targetReps: String(e.targetReps ?? e.reps ?? '8-12'),
-          targetRPE: e.targetRPE ?? e.rpe ?? 8,
-          targetWeight: e.targetWeight ?? null,
-          targetMuscles: e.targetMuscles || d.bodyParts || [],
-          notes: e.notes ?? '',
-        })),
+        exercises: (d.exercises || []).map((e: any) => {
+          const exerciseType: ExerciseType = (['Primary', 'Secondary', 'Isolation'].includes(e.exerciseType) ? e.exerciseType : 'Secondary');
+          // A prescription (compound / drop-set scheme) overrides the tier default —
+          // its reps are the coach's exact numbers, not a tier-derived range. Only
+          // fall back to the canonical tier reps when there's no explicit scheme.
+          const hasPrescription = typeof e.prescription === 'string' && e.prescription.trim().length > 0;
+          return {
+            name: e.name || 'Unknown',
+            exerciseType,
+            targetSets: e.targetSets ?? e.sets ?? 3,
+            // targetReps: trust an explicit reps string only when the coach gave a
+            // prescription; otherwise keep the canonical tier range.
+            targetReps: hasPrescription && e.targetReps ? String(e.targetReps) : repsForType(exerciseType),
+            targetRPE: e.targetRPE ?? e.rpe ?? 8,
+            targetWeight: e.targetWeight ?? null,
+            targetMuscles: e.targetMuscles || d.bodyParts || [],
+            notes: e.notes ?? '',
+            // Preserve tier + the superset/compound-set structure so AI-designed or
+            // AI-edited programs don't silently drop them (previously tier was lost).
+            tier: (['core', 'standard', 'optional'].includes(e.tier) ? e.tier : undefined),
+            prescription: hasPrescription ? e.prescription.trim() : undefined,
+            supersetGroup: (typeof e.supersetGroup === 'string' && e.supersetGroup.trim()) ? e.supersetGroup.trim() : undefined,
+          };
+        }),
         completed: d.completed ?? false,
         completedSessionId: d.completedSessionId,
         completedAt: d.completedAt,
@@ -1011,7 +1039,13 @@ After the changes, write a 1-2 sentence summary of what you changed and why.`;
                 if (exIdx >= 0) {
                   const ex = day.exercises[exIdx];
                   if (change.updates.targetSets != null) ex.targetSets = change.updates.targetSets;
-                  if (change.updates.targetReps != null) ex.targetReps = change.updates.targetReps;
+                  // Direct targetReps overrides ignored: tier is the source of truth.
+                  // To change reps, the LLM must change exerciseType (which auto-rederives reps).
+                  const newType = (change.updates as any).exerciseType;
+                  if (newType && ['Primary', 'Secondary', 'Isolation'].includes(newType)) {
+                    ex.exerciseType = newType as ExerciseType;
+                    ex.targetReps = repsForType(ex.exerciseType);
+                  }
                   if (change.updates.targetRPE != null) ex.targetRPE = change.updates.targetRPE;
                   if (change.updates.targetWeight != null) ex.targetWeight = change.updates.targetWeight;
                 }
@@ -1021,7 +1055,12 @@ After the changes, write a 1-2 sentence summary of what you changed and why.`;
                   const ex = day.exercises[exIdx];
                   ex.name = change.updates.newName || ex.name;
                   if (change.updates.targetSets != null) ex.targetSets = change.updates.targetSets;
-                  if (change.updates.targetReps != null) ex.targetReps = change.updates.targetReps;
+                  const newType = (change.updates as any).exerciseType;
+                  if (newType && ['Primary', 'Secondary', 'Isolation'].includes(newType)) {
+                    ex.exerciseType = newType as ExerciseType;
+                  }
+                  // Re-derive targetReps every swap (handles tier change AND same-tier rename).
+                  ex.targetReps = repsForType(ex.exerciseType);
                   if (change.updates.targetRPE != null) ex.targetRPE = change.updates.targetRPE;
                   if (change.updates.targetWeight != null) ex.targetWeight = change.updates.targetWeight;
                 }
@@ -1033,12 +1072,19 @@ After the changes, write a 1-2 sentence summary of what you changed and why.`;
                 break;
               case 'add':
                 if (change.updates.newExercise) {
+                  const newEx = change.updates.newExercise as any;
+                  const candidateType = newEx.exerciseType ?? (change.updates as any).exerciseType;
+                  const newExType: ExerciseType = (['Primary', 'Secondary', 'Isolation'].includes(candidateType)
+                    ? candidateType
+                    : 'Secondary');
                   day.exercises.push({
-                    name: change.updates.newExercise.name || change.updates.newName || 'New Exercise',
+                    name: newEx.name || change.updates.newName || 'New Exercise',
+                    exerciseType: newExType,
                     targetSets: change.updates.targetSets || 3,
-                    targetReps: change.updates.targetReps || '8-12',
+                    targetReps: repsForType(newExType),
                     targetRPE: change.updates.targetRPE || 8,
                     targetWeight: change.updates.targetWeight,
+                    targetMuscles: newEx.targetMuscles || [],
                   });
                 }
                 break;
@@ -1374,8 +1420,8 @@ Return JSON:
 
       return {
         id: `wr_${Date.now()}`,
-        weekStartDate: weekStart.toISOString().split('T')[0],
-        weekEndDate: now.toISOString().split('T')[0],
+        weekStartDate: localDateStr(weekStart),
+        weekEndDate: localDateStr(now),
         timestamp: Date.now(),
         totalSessions: weekSessions.length,
         totalSets,

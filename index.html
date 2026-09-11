@@ -8,10 +8,15 @@
     <meta name="theme-color" content="#3b82f6">
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-    <link href="https://fonts.googleapis.com/css2?family=Fredoka+One&family=Quicksand:wght@400;500;600;700&display=swap" rel="stylesheet">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Fredoka+One&family=Noto+Sans+TC:wght@400;500;700;900&family=Quicksand:wght@400;500;600;700&display=swap" rel="stylesheet">
     <style>
         body {
-            font-family: 'Quicksand', sans-serif;
+            /* Latin glyphs → Quicksand (game look); CJK glyphs fall through to
+               Noto Sans TC so all 中文 renders in ONE consistent font instead of
+               each OS's default. Per-glyph fallback keeps English + 中文 unified. */
+            font-family: 'Quicksand', 'Noto Sans TC', sans-serif;
             background: #0d0d12;
             color: #e2e8f0;
             min-height: 100vh;
@@ -295,7 +300,11 @@
             100% { width: 0%; transform: translateX(100%); }
         }
 
-        .font-game { font-family: 'Fredoka One', cursive; }
+        /* Headings/labels: Latin → Fredoka One (heavy display); CJK → Noto Sans TC
+           at weight 700 so 中文 標題 reads as bold to match the Latin display face.
+           font-synthesis:none stops the browser faux-bolding single-weight Fredoka
+           One — Latin keeps its native shape, CJK uses Noto Sans TC's real 700. */
+        .font-game { font-family: 'Fredoka One', 'Noto Sans TC', cursive; font-weight: 700; font-synthesis: none; }
         .glass-light {
             background: rgba(255, 255, 255, 0.8);
             backdrop-filter: blur(8px);

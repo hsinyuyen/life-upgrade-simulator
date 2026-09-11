@@ -1,5 +1,5 @@
 import { initializeApp } from "firebase/app";
-import { getFirestore } from "firebase/firestore";
+import { initializeFirestore, persistentLocalCache, persistentMultipleTabManager } from "firebase/firestore";
 import { getAuth } from "firebase/auth";
 import { getStorage } from "firebase/storage";
 
@@ -15,6 +15,12 @@ const firebaseConfig = {
 
 // Initialize Firebase
 const app = initializeApp(firebaseConfig);
-export const db = getFirestore(app);
+// Offline persistence（IndexedDB）：頁面在寫入完成前被關閉時，
+// 排隊中的寫入會保留下來，下次開啟自動送出 —— 沒有這個，
+// 關頁面的瞬間存檔就直接消失（紀錄遺失的來源之一）。
+// multi-tab manager 讓多個分頁共用同一份快取，避免互搶。
+export const db = initializeFirestore(app, {
+  localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() }),
+});
 export const auth = getAuth(app);
 export const storage = getStorage(app);

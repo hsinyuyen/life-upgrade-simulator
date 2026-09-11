@@ -204,6 +204,12 @@ export interface FoodEntry {
   source: 'barcode' | 'search' | 'manual' | 'saved';
   barcode?: string;
   timestamp: number;
+  /**
+   * Written by the recipe calculator's one-tap log. Marks the entry as
+   * recipe-generated so re-logging replaces the previous set instead of
+   * duplicating every ingredient.
+   */
+  fromRecipe?: boolean;
 }
 
 export interface SavedFood {
@@ -214,6 +220,12 @@ export interface SavedFood {
   carbs: number;
   fat: number;
   servingSize: string;
+  /**
+   * Base amount in grams the macros above refer to (e.g. 150 = the numbers are
+   * for 150g). Undefined for legacy entries saved before this field existed —
+   * fall back to parsing servingSize, then to 100g.
+   */
+  referenceGrams?: number;
   barcode?: string;
   timesUsed: number;
   createdAt: number;
@@ -243,11 +255,33 @@ export interface NutritionBuff {
   reason: string;
 }
 
+/**
+ * One ingredient selected into the recipe builder. Points at a SavedFood in the
+ * same library (the ingredient database); `baseAmount` is the anchor the solver
+ * prefers to stay near when several gram combinations all hit the target.
+ */
+export interface RecipeIngredient {
+  savedFoodId: string;
+  baseAmount: number;     // grams, or servings for unit-based foods
+  /** Fixed at baseAmount — the solver holds it and adjusts the others instead. */
+  locked?: boolean;
+}
+
 export interface NutritionData {
   savedFoods: SavedFood[];
   dailyLogs: DailyNutritionLog[];
   macroTargets: MacroTargets | null;
+  /** Ingredients the solver scales to hit the day's macro target. */
+  recipeIngredients?: RecipeIngredient[];
+  /**
+   * Carb-cycling day type per date ("YYYY-MM-DD" -> training|rest). Remembers the
+   * choice so it doesn't reset to "training" every time the panel reopens.
+   */
+  dayTypes?: Record<string, 'training' | 'rest'>;
 }
+
+/** 存檔結果。呼叫端可據此顯示「已存進雲端 / 儲存失敗」給使用者看。 */
+export type SaveResult = { ok: true } | { ok: false; reason: string };
 
 // ===== Workout Panel Types =====
 
@@ -300,6 +334,11 @@ export interface Exercise {
   totalVolume: number;
   xpEarned: number;
   isPR: boolean;
+  // Carried over from the program when a plan day is loaded, so the operation
+  // cues survive into the active-log view and the saved session history.
+  notes?: string;              // technique / tempo cues (備註)
+  prescription?: string;       // exact loading scheme for compound / drop sets (複合組)
+  supersetGroup?: string;      // shared label = performed as a superset (超級組)
 }
 
 export interface WorkoutSession {
@@ -349,6 +388,8 @@ export interface E1RMEntry {
 
 // ===== Training Program Types =====
 
+export type ExerciseTier = 'core' | 'standard' | 'optional';
+
 export interface ProgramExercise {
   name: string;
   exerciseType: ExerciseType;
@@ -358,6 +399,19 @@ export interface ProgramExercise {
   targetWeight?: number;
   targetMuscles: BodyPart[];
   notes?: string;
+  // Exact per-set loading scheme for compound / drop sets (復合組 / 遞減組),
+  // e.g. "45kg×8 → 30kg×10  ×2組". Free-text because these prescriptions
+  // (descending weights within one set) can't be expressed by targetSets/Reps.
+  prescription?: string;
+  // Superset grouping (超級組). Consecutive exercises sharing the same non-empty
+  // label are performed back-to-back as one superset and rendered bracketed.
+  supersetGroup?: string;
+  // Adaptive Execution tier — controls visibility under Tier A/B/C day modes.
+  //   core      = always shown (must do even on survival days)
+  //   standard  = shown on full + medium days (default for Primary/Secondary)
+  //   optional  = shown only on full days (typical for Isolation)
+  // Default if undefined: derived from exerciseType (Primary->standard, Isolation->optional).
+  tier?: ExerciseTier;
 }
 
 export interface ProgramDay {
@@ -392,6 +446,31 @@ export interface TrainingProgram {
   currentDayInWeek: number;
   iterationCount: number;
   lastIteratedAt?: number;
+}
+
+// ===== Program Template Library =====
+
+export interface ProgramReview {
+  id: string;
+  timestamp: number;
+  rating: number;        // 1-5 stars
+  comment: string;
+}
+
+/**
+ * A reusable training-plan template kept in a library. Activating a template
+ * deep-copies its `program` into WorkoutData.trainingProgram with progress reset.
+ * `source`: builtin (shipped), ai (coach-generated), custom (saved by the user).
+ */
+export interface ProgramTemplate {
+  id: string;
+  name: string;
+  source: 'builtin' | 'ai' | 'custom';
+  createdAt: number;
+  program: TrainingProgram;
+  reviews: ProgramReview[];
+  lastActivatedAt?: number;
+  stoppedAt?: number;
 }
 
 export interface IterationLog {
@@ -497,6 +576,9 @@ export interface WorkoutData {
   currentCycle?: TrainingCycle;
   exerciseE1RMs?: Record<string, E1RMEntry[]>;
   trainingProgram?: TrainingProgram;
+  // Program template library + which template is currently active (null = none).
+  programTemplates?: ProgramTemplate[];
+  activeProgramTemplateId?: string | null;
   iterationLogs?: IterationLog[];
   cardioSessions?: CardioSession[];
   recoveryScores?: RecoveryScore[];

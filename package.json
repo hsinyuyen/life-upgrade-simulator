@@ -8,7 +8,9 @@
     "build": "vite build",
     "preview": "vite preview",
     "cap:sync": "vite build && cap sync android",
-    "cap:open": "cap open android"
+    "cap:open": "cap open android",
+    "deploy": "vite build && firebase deploy --only hosting",
+    "deploy:prebuilt": "firebase deploy --only hosting --public dist-new"
   },
   "dependencies": {
     "@capacitor/android": "^8.2.0",

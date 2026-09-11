@@ -1,8 +1,9 @@
 
 import React, { useState, useEffect } from 'react';
-import { UserStats, Activity, Category, QuestItem, DailyDebuff, EmergencyDebuff, DietData, NutritionBuff, WorkoutData, StoryState, StoryChapter, CharacterSkin, SkinDecoration, WeeklyReport, TrendSnapshot } from './types';
+import { UserStats, Activity, Category, QuestItem, DailyDebuff, EmergencyDebuff, DietData, NutritionBuff, WorkoutData, StoryState, StoryChapter, CharacterSkin, SkinDecoration, WeeklyReport, TrendSnapshot, SaveResult } from './types';
 import { AvatarSection } from './components/AvatarSection';
 import { AdminPanel } from './components/AdminPanel';
+import { INITIAL_PLAN_PROGRAM, INITIAL_PLAN_DIET_DATA, hydrateTemplates, dehydrateTemplates } from './data/initialPlan';
 import { DietPanel } from './components/DietPanel';
 import { WorkoutPanel } from './components/WorkoutPanel';
 import { SkinShop } from './components/SkinShop';
@@ -10,7 +11,8 @@ import { Auth, LogoutButton } from './components/Auth';
 import { geminiService } from './services/geminiService';
 import { db, auth } from './firebase';
 import { onAuthStateChanged, User } from 'firebase/auth';
-import { doc, setDoc, onSnapshot, getDoc, updateDoc, increment } from 'firebase/firestore';
+import { doc, setDoc, onSnapshot, getDoc, updateDoc, increment, deleteField, deleteDoc } from 'firebase/firestore';
+import { localDateStr } from './utils/date';
 import { 
   Plus, 
   ChevronRight, 
@@ -60,7 +62,7 @@ const INITIAL_STATS: UserStats = {
   dailyDebuff: null as any,
   emergencyDebuffs: [],
   dailyActivityCounts: {},
-  lastActivityDate: new Date().toISOString().split('T')[0],
+  lastActivityDate: localDateStr(),
   neurozoidsToday: 0,
   deductionsCountToday: 0,
   logPoints: 10,
@@ -78,8 +80,9 @@ const cleanDataForFirebase = (obj: any) => {
   }
 };
 
-// Helper: get today's date string
-const getTodayStr = () => new Date().toISOString().split('T')[0];
+// Helper: get today's date string（本地時區 —— 舊版用 UTC，
+// 早上 8 點前的紀錄會被掛到前一天，看起來像「今天的紀錄不見了」）
+const getTodayStr = () => localDateStr();
 
 // Helper: get end of today timestamp (23:59:59)
 const getEndOfToday = () => {
@@ -442,7 +445,45 @@ const App: React.FC = () => {
         console.log("  - stats healthXP:", data.stats?.healthXP ?? "N/A");
         
         if (data.stats) {
-          setStats({ ...INITIAL_STATS, ...data.stats });
+          // basePhoto 已移出主文件，每次快照都要把它補回本地 state。
+          setStats({
+            ...INITIAL_STATS,
+            ...data.stats,
+            ...(basePhotoRef.current ? { basePhoto: basePhotoRef.current } : {}),
+          });
+
+          if (!basePhotoLoadedRef.current) {
+            basePhotoLoadedRef.current = true;
+            const legacyPhoto = (data.stats as any).basePhoto;
+            const photoDoc = doc(db, 'users', user.uid, 'assets', 'basePhoto');
+            if (typeof legacyPhoto === 'string' && legacyPhoto.length > 0) {
+              // 一次性遷移：舊資料的 basePhoto 還在主文件裡，搬出去並刪掉原欄位，
+              // 直接把主文件縮小 ~360KB（這是寫入失敗、紀錄遺失的主因）。
+              basePhotoRef.current = legacyPhoto;
+              (async () => {
+                try {
+                  await setDoc(photoDoc, { data: legacyPhoto });
+                  await updateDoc(userDoc, { 'stats.basePhoto': deleteField(), 'stats.hasBasePhoto': true });
+                  console.log(`basePhoto 已搬到子文件，主文件釋出約 ${Math.round(legacyPhoto.length / 1024)} KB`);
+                } catch (err) {
+                  console.warn('basePhoto 遷移失敗（不影響使用）:', err);
+                }
+              })();
+            } else if ((data.stats as any).hasBasePhoto) {
+              (async () => {
+                try {
+                  const snap = await getDoc(photoDoc);
+                  const b64 = snap.exists() ? snap.data()?.data : undefined;
+                  if (b64) {
+                    basePhotoRef.current = b64;
+                    setStats(prev => ({ ...prev, basePhoto: b64 }));
+                  }
+                } catch (err) {
+                  console.warn('basePhoto 載入失敗:', err);
+                }
+              })();
+            }
+          }
         } else {
           setStats(INITIAL_STATS);
         }
@@ -455,28 +496,72 @@ const App: React.FC = () => {
 
         if (data.questItems) {
           setQuestItems(data.questItems);
-        } else {
+        } else if (isInitialLoad) {
+          // Only seed defaults on the FIRST load. Subsequent listener fires that
+          // happen to omit a field (partial response / transient network issue)
+          // must NOT clobber existing local state — that's how diet logs were
+          // disappearing. See data-clearing bug investigation.
           setQuestItems([]);
         }
 
         if (data.dietData) {
           setDietData(data.dietData);
-        } else {
+        } else if (isInitialLoad) {
           setDietData(INITIAL_DIET_DATA);
         }
 
         if (data.workoutData) {
-          setWorkoutData(data.workoutData);
-        } else {
+          // 內建範本的課表內容存檔時被拿掉了（省空間），讀回來時補上。
+          setWorkoutData({
+            ...data.workoutData,
+            programTemplates: hydrateTemplates(data.workoutData.programTemplates),
+          });
+        } else if (isInitialLoad) {
           setWorkoutData(INITIAL_WORKOUT_DATA);
         }
 
         if (data.storyState) {
           setStoryState({ ...INITIAL_STORY_STATE, ...data.storyState });
-        } else {
+        } else if (isInitialLoad) {
           setStoryState(INITIAL_STORY_STATE);
         }
         
+        // ── 關鍵：同步更新 refs + 守衛基準 ──────────────────────────────
+        // 1) refs 原本只靠 useEffect 更新（在 render 之後才跑）。若有同步在
+        //    那之前觸發，就會用到初始空值，把使用者資料覆蓋成空白。
+        //    這裡在收到伺服器資料的當下就直接寫入，消除這個時間差。
+        // 2) lastKnownCounts 原本每次載入都從 0 開始，導致「本次工作階段的
+        //    第一次同步」完全不受守衛保護 —— dietData 就是這樣被寫成空白的。
+        //    改成一收到伺服器資料就設好基準，第一次同步起就有保護。
+        if (data.dietData) dietDataRef.current = data.dietData;
+        if (data.workoutData) {
+          workoutDataRef.current = {
+            ...data.workoutData,
+            programTemplates: hydrateTemplates(data.workoutData.programTemplates),
+          };
+        }
+        if (data.questItems) questItemsRef.current = data.questItems;
+        if (data.storyState) storyStateRef.current = { ...INITIAL_STORY_STATE, ...data.storyState };
+
+        const srvDiet = data.dietData ?? {};
+        const srvWorkout = data.workoutData ?? {};
+        lastKnownCounts.current = {
+          activities:     data.activities?.length ?? 0,
+          dailyLogs:      srvDiet?.nutritionData?.dailyLogs?.length ?? 0,
+          bodyLogs:       srvDiet?.bodyLogs?.length ?? 0,
+          sessions:       srvWorkout?.sessions?.length ?? 0,
+          cardio:         srvWorkout?.cardioSessions?.length ?? 0,
+          savedExercises: srvWorkout?.savedExercises?.length ?? 0,
+          routines:       srvWorkout?.routines?.length ?? 0,
+          e1rmKeys:       Object.keys(srvWorkout?.exerciseE1RMs ?? {}).length,
+          prKeys:         Object.keys(srvWorkout?.exercisePRs ?? {}).length,
+          planHistory:    srvDiet?.planHistory?.length ?? 0,
+          planPresent:    !!srvDiet?.currentPlan,
+          profilePresent: !!srvDiet?.profile,
+          programPresent: !!srvWorkout?.trainingProgram,
+          macroPresent:   !!srvDiet?.nutritionData?.macroTargets,
+        };
+
         dataLoadedRef.current = true;
         setIsInitialLoad(false);
       } else {
@@ -586,17 +671,178 @@ const App: React.FC = () => {
     return () => clearTimeout(timer);
   }, [isInitialLoad, storyState.initialized, storyState.pendingMission]);
 
-  const syncToFirebase = async (newStats: UserStats, newActivities: Activity[], newQuests?: QuestItem[], newDietData?: DietData, newWorkoutData?: WorkoutData, newStoryState?: StoryState) => {
+  // Track last-known counts so we can detect destructive shrinkage in syncToFirebase.
+  // One ref holding all counts is simpler than 11 separate refs.
+  const lastKnownCounts = React.useRef({
+    dailyLogs: 0, bodyLogs: 0, sessions: 0, cardio: 0,
+    savedExercises: 0, routines: 0, e1rmKeys: 0, prKeys: 0,
+    planHistory: 0, activities: 0,
+    planPresent: false, profilePresent: false, programPresent: false, macroPresent: false,
+  });
+  // Throttle auto-backup snapshots to 1/hour
+  const lastBackupMs = React.useRef<number>(0);
+  // 只提醒一次，避免每次 sync 都跳窗
+  const sizeWarnedRef = React.useRef(false);
+  const writeFailedRef = React.useRef(false);
+  const dropWarnedRef = React.useRef(false);
+  // basePhoto 是 ~360KB 的 base64 原圖，只有產生角色造型時才用得到，
+  // 卻佔掉主文件近 4 成空間。改存到子文件 users/{uid}/assets/basePhoto，
+  // 主文件只留一個布林值。這兩個 ref 用來避免重複寫入 / 重複載入。
+  const basePhotoRef = React.useRef<string | undefined>(undefined);
+  const basePhotoLoadedRef = React.useRef(false);
+  const backupInFlightRef = React.useRef(false);
+
+  /**
+   * 每日一次的整份快照備份。刻意設計成：
+   *   · 只在主存檔成功後才呼叫，且呼叫端不 await —— 永遠不擋使用者資料。
+   *   · 時間戳在「開始前」就寫入，避免兩條並行 sync 各備份一次。
+   *   · 用一份小小的索引文件記錄備份 id 來清理，不再把所有備份整包下載。
+   */
+  const maybeBackup = async (userDoc: any, uid: string) => {
+    const nowMs = Date.now();
+    if (backupInFlightRef.current) return;
+    if (nowMs - lastBackupMs.current < 24 * 60 * 60 * 1000) return;
+    backupInFlightRef.current = true;
+    lastBackupMs.current = nowMs;
+    try {
+      const snap = await getDoc(userDoc);
+      const current = snap.exists() ? (snap.data() as Record<string, any>) : null;
+      if (!current) return;
+      await setDoc(doc(db, 'users', uid, 'backups', String(nowMs)), { ...current, _backupAt: nowMs });
+
+      const idxRef = doc(db, 'users', uid, 'assets', 'backupIndex');
+      const idxSnap = await getDoc(idxRef);
+      const prev: string[] = (idxSnap.exists() ? idxSnap.data()?.ids : []) ?? [];
+      const all = Array.from(new Set([...prev, String(nowMs)]));
+      // 保留最近 7 天的備份（備份 id 就是建立當下的毫秒時間戳，
+      // 所以不必讀取文件內容就能判斷新舊）。
+      const RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+      const keep = all.filter(id => {
+        const t = Number(id);
+        return Number.isFinite(t) && nowMs - t < RETENTION_MS;
+      });
+      const drop = all.filter(id => !keep.includes(id));
+      await setDoc(idxRef, { ids: keep });
+      await Promise.all(drop.map(id => deleteDoc(doc(db, 'users', uid, 'backups', id)).catch(() => {})));
+    } catch (err) {
+      console.warn('Backup failed (non-fatal):', err);
+    } finally {
+      backupInFlightRef.current = false;
+    }
+  };
+
+  // ── Latest-state refs ────────────────────────────────────────────────────
+  // syncToFirebase writes the WHOLE state blob every call. Most callers only
+  // pass stats/activities and leave workout/diet/story/quests undefined, which
+  // previously fell back to the CLOSURE's value. A sync fired from a stale
+  // closure (timers, buff/debuff expiry, level-up, async .then callbacks) would
+  // then write an OLD workoutData over a freshly-completed session — reverting
+  // the program to the same day. These refs always hold the latest committed
+  // state, so the fallback uses fresh data no matter which closure calls.
+  const workoutDataRef = React.useRef(workoutData);
+  const dietDataRef = React.useRef(dietData);
+  const questItemsRef = React.useRef(questItems);
+  const storyStateRef = React.useRef(storyState);
+  React.useEffect(() => { workoutDataRef.current = workoutData; }, [workoutData]);
+  React.useEffect(() => { dietDataRef.current = dietData; }, [dietData]);
+  React.useEffect(() => { questItemsRef.current = questItems; }, [questItems]);
+  React.useEffect(() => { storyStateRef.current = storyState; }, [storyState]);
+
+  const syncToFirebase = async (newStats: UserStats, newActivities: Activity[], newQuests?: QuestItem[], newDietData?: DietData, newWorkoutData?: WorkoutData, newStoryState?: StoryState, opts?: { handled?: boolean }): Promise<SaveResult> => {
+    // 這次呼叫是否帶著明確的使用者資料（完成訓練、存飲食…）。
+    // 帶了卻沒寫成，就是實際的資料遺失 —— 必須讓使用者看到，不能只寫 console。
+    const carriesUserData = !!(newWorkoutData || newDietData || newQuests || newStoryState);
+    const reportDrop = (why: string): SaveResult => {
+      console.warn(`Sync dropped: ${why}`);
+      // opts.handled 代表呼叫端會自己把結果顯示給使用者（例如完成訓練的存檔彈窗），
+      // 這時就不要再跳一次 alert。
+      if (carriesUserData && !opts?.handled && !dropWarnedRef.current) {
+        dropWarnedRef.current = true;
+        alert(`⚠️ 這次的變更沒有存進雲端
+
+原因：${why}
+
+請重新整理後再試一次；若持續發生請告知。`);
+      }
+      return { ok: false, reason: why };
+    };
+
     if (isInitialLoad || !user) {
-      console.log("Sync skipped: initial load in progress or no user");
-      return;
+      return reportDrop('資料仍在初始化中（initial load）或尚未登入');
     }
 
     // CRITICAL: Don't sync until Firebase data has been loaded at least once
     if (!dataLoadedRef.current) {
-      console.warn("Sync blocked: Firebase data has not been loaded yet. Refusing to overwrite.");
-      return;
+      return reportDrop('Firebase 資料尚未載入完成，拒絕覆蓋');
     }
+
+    // Declare userDoc up-front so backup block (later) can read current state.
+    // (Previously userDoc was only declared inside the write try-block, which caused
+    //  a ReferenceError in the backup block and silently lost the entire sync.)
+    const userDoc = doc(db, "users", user.uid);
+
+    // Defense-in-depth: refuse to shrink ANY critical field from N>0 to 0,
+    // or to clear existing object fields. Real user actions almost never wipe
+    // history in one sync; this is the signature of a stale-state bug.
+    // Fall back to the latest-committed refs, NOT the (possibly stale) closure.
+    const candidateDiet = newDietData || dietDataRef.current;
+    const candidateWorkout = newWorkoutData || workoutDataRef.current;
+    // A caller passing workoutData explicitly INTENDS that exact shape — e.g.
+    // stopping a program deliberately clears trainingProgram. Only guard the
+    // program present→absent case for implicit (ref-fallback) syncs, which are
+    // the ones a stale closure could wipe unintentionally.
+    const workoutExplicit = !!newWorkoutData;
+
+    // Snapshot all incoming counts
+    const c = {
+      activities:      newActivities?.length ?? 0,
+      dailyLogs:       candidateDiet?.nutritionData?.dailyLogs?.length ?? 0,
+      bodyLogs:        candidateDiet?.bodyLogs?.length ?? 0,
+      sessions:        candidateWorkout?.sessions?.length ?? 0,
+      cardio:          candidateWorkout?.cardioSessions?.length ?? 0,
+      savedExercises:  candidateWorkout?.savedExercises?.length ?? 0,
+      routines:        candidateWorkout?.routines?.length ?? 0,
+      e1rmKeys:        Object.keys(candidateWorkout?.exerciseE1RMs ?? {}).length,
+      prKeys:          Object.keys(candidateWorkout?.exercisePRs ?? {}).length,
+      planHistory:     candidateDiet?.planHistory?.length ?? 0,
+      planPresent:     !!candidateDiet?.currentPlan,
+      profilePresent:  !!candidateDiet?.profile,
+      programPresent:  !!candidateWorkout?.trainingProgram,
+      macroPresent:    !!candidateDiet?.nutritionData?.macroTargets,
+    };
+    const l = lastKnownCounts.current;
+
+    /**
+     * 大幅縮水攔截。舊版只擋「歸零」（N>0 → 0），所以 37 筆訓練紀錄被寫成
+     * 1 筆時完全放行 —— 使用者的訓練歷史就是這樣一路被吃掉的。
+     * 改成：只要掉到已知值的一半以下就攔（已知值 >= 4 才套用，
+     * 避免資料很少時誤擋正常的刪除操作）。
+     */
+    const shrank = (now: number, known: number) =>
+      known >= 4 ? now < known * 0.5 : now === 0 && known > 0;
+
+    const checks: Array<[string, boolean]> = [
+      // activities 之前沒有守衛 —— stale closure 傳進舊的 activities 一樣會
+      // 整串蓋掉，補上與其他欄位相同的縮水攔截。
+      ['activities',     shrank(c.activities, l.activities)],
+      ['dailyLogs',      shrank(c.dailyLogs, l.dailyLogs)],
+      ['bodyLogs',       shrank(c.bodyLogs, l.bodyLogs)],
+      ['sessions',       shrank(c.sessions, l.sessions)],
+      ['cardioSessions', shrank(c.cardio, l.cardio)],
+      ['savedExercises', shrank(c.savedExercises, l.savedExercises)],
+      ['exerciseE1RMs',  shrank(c.e1rmKeys, l.e1rmKeys)],
+      ['exercisePRs',    shrank(c.prKeys, l.prKeys)],
+      ['currentPlan',    !c.planPresent && l.planPresent],
+      ['profile',        !c.profilePresent && l.profilePresent],
+      ['trainingProgram', !workoutExplicit && !c.programPresent && l.programPresent],
+      ['macroTargets',   !c.macroPresent && l.macroPresent],
+    ];
+    const blocked = checks.find(([_, isBlocked]) => isBlocked);
+    if (blocked) {
+      console.warn('Last known counts:', l, 'Incoming:', c);
+      return reportDrop(`防呆守衛攔截：${blocked[0]} 會異常縮水（雲端 ${(l as any)[blocked[0] === 'cardioSessions' ? 'cardio' : blocked[0] === 'exerciseE1RMs' ? 'e1rmKeys' : blocked[0] === 'exercisePRs' ? 'prKeys' : blocked[0]] ?? '?'} → 這次 ${(c as any)[blocked[0] === 'cardioSessions' ? 'cardio' : blocked[0] === 'exerciseE1RMs' ? 'e1rmKeys' : blocked[0] === 'exercisePRs' ? 'prKeys' : blocked[0]] ?? '?'}）`);
+    }
+    lastKnownCounts.current = c;
 
     // Safety check: Don't sync if stats XP are ALL zero (likely initial state accidentally leaking)
     if (newStats.healthXP === 0 && newStats.careerXP === 0 && newStats.knowledgeXP === 0 && (newStats.familySocialXP ?? 0) === 0 && newStats.level === 1) {
@@ -604,26 +850,77 @@ const App: React.FC = () => {
       if (newActivities.length === 0) {
         console.log("Syncing brand new user profile (all zeros, no activities).");
       } else {
-        console.warn("Sync blocked: Stats are all zeros but activities exist. This looks like a state reset bug.");
-        return;
+        return reportDrop('stats 全為 0 但有活動紀錄，疑似狀態被重置');
       }
     }
 
     let payload: any = null;
     try {
-      const userDoc = doc(db, "users", user.uid);
-      
-      payload = cleanDataForFirebase({
-        stats: newStats,
-        activities: newActivities,
-        questItems: newQuests || questItems,
-        dietData: newDietData || dietData,
-        workoutData: newWorkoutData || workoutData,
-        storyState: newStoryState || storyState,
-      });
+      // 抽掉 basePhoto（改存子文件），主文件只留 hasBasePhoto 旗標。
+      const { basePhoto: _bp, ...statsForDoc } = newStats as any;
+      const dietToWrite = newDietData || dietDataRef.current;
+      const workoutToWrite = newWorkoutData || workoutDataRef.current;
 
-      console.log("Syncing to Firebase, payload size approx:", JSON.stringify(payload).length, "bytes");
+      const raw: any = {
+        stats: { ...statsForDoc, hasBasePhoto: !!(newStats.basePhoto || basePhotoRef.current) },
+        activities: newActivities,
+        questItems: newQuests || questItemsRef.current,
+        storyState: newStoryState || storyStateRef.current,
+      };
+
+      // 絕不把「初始空白物件」寫上雲端。省略該區塊即可 —— merge 會保留
+      // 伺服器上原有的值。（飲食資料就是被寫成 INITIAL_DIET_DATA 而清空的。）
+      if (dietToWrite && dietToWrite !== INITIAL_DIET_DATA) {
+        raw.dietData = dietToWrite;
+      } else {
+        console.warn('Sync: dietData 仍是初始空值，略過寫入以免覆蓋雲端資料');
+      }
+      if (workoutToWrite && workoutToWrite !== INITIAL_WORKOUT_DATA) {
+        // 內建範本的 program 寫在程式碼裡，不必存進 Firestore（省 ~130KB）。
+        raw.workoutData = { ...workoutToWrite, programTemplates: dehydrateTemplates(workoutToWrite.programTemplates) };
+      } else {
+        console.warn('Sync: workoutData 仍是初始空值，略過寫入以免覆蓋雲端資料');
+      }
+
+      payload = cleanDataForFirebase(raw);
+
+      // Firestore 單一文件上限 1 MiB。超過時 setDoc 會整筆失敗，
+      // 之後 onSnapshot 會用伺服器舊資料覆蓋本地 state — 訓練紀錄就這樣消失。
+      // 所以接近上限時要先出聲，不能等到寫入失敗才發現。
+      const payloadBytes = new Blob([JSON.stringify(payload)]).size;
+      const LIMIT = 1048576;
+      console.log(`Syncing to Firebase, payload ${(payloadBytes / 1024).toFixed(1)} KB (${((payloadBytes / LIMIT) * 100).toFixed(0)}% of 1 MiB limit)`);
+      if (payloadBytes > LIMIT * 0.85 && !sizeWarnedRef.current) {
+        sizeWarnedRef.current = true;
+        console.warn(`⚠️ 資料量已達 Firestore 單一文件上限的 ${((payloadBytes / LIMIT) * 100).toFixed(0)}%。`);
+        alert(
+          `⚠️ 儲存空間快滿了（${(payloadBytes / 1024).toFixed(0)} KB / 1024 KB）。
+
+` +
+          `超過上限後，新的訓練紀錄將無法存檔。
+請清理舊資料（如頭像原圖、舊的每週報告）。`
+        );
+      }
       await setDoc(userDoc, payload, { merge: true });
+      writeFailedRef.current = false;
+
+      // basePhoto 只在真的變動時才寫（360KB，不該每次 sync 都送）。
+      // 注意：這段必須在 return 之前 —— 之前被誤放在 return 後面變成死碼，
+      // 造成新頭像原圖永遠沒存進子文件。
+      if (newStats.basePhoto && newStats.basePhoto !== basePhotoRef.current) {
+        basePhotoRef.current = newStats.basePhoto;
+        try {
+          await setDoc(doc(db, 'users', user.uid, 'assets', 'basePhoto'), { data: newStats.basePhoto });
+        } catch (photoErr) {
+          console.warn('basePhoto 子文件寫入失敗（非致命）:', photoErr);
+        }
+      }
+
+      // 備份只在使用者資料「確定寫入成功之後」才做，而且不 await：
+      // 舊版把備份放在寫入之前並 await，其中清理步驟會下載全部備份
+      // （18 份 × ~850KB ≈ 18MB）。使用者在那之前重新整理，訓練紀錄就沒寫進去。
+      void maybeBackup(userDoc, user.uid);
+      return { ok: true };
     } catch (e: any) {
       console.error("Firebase sync failed:", e);
       if (e.message?.includes('BLOCKED_BY_CLIENT') || e.code === 'unavailable') {
@@ -633,6 +930,23 @@ const App: React.FC = () => {
       } else if (e.message?.includes('400') || e.code === 'failed-precondition') {
         console.warn("Detected Firestore connection issue (400). This may be a temporary network glitch.");
       }
+      // 任何寫入失敗都代表「畫面上看到的進度沒有存進去」。以前這裡只有
+      // console.error，使用者完全不知道，下次打開才發現紀錄不見 —— 必須明講。
+      const size = payload ? (new Blob([JSON.stringify(payload)]).size / 1024).toFixed(0) : '?';
+      if (!opts?.handled && !writeFailedRef.current) {
+        writeFailedRef.current = true;
+        alert(
+          `❌ 儲存失敗，這次的紀錄沒有存進雲端！
+
+` +
+          `資料量：${size} KB（上限 1024 KB）
+錯誤：${e.code || e.message || e}
+
+` +
+          `請不要關閉頁面，先截圖保留這次的紀錄。`
+        );
+      }
+      return { ok: false, reason: `寫入失敗（${size} KB）：${e.code || e.message || e}` };
     }
   };
 
@@ -2040,6 +2354,39 @@ const App: React.FC = () => {
             setShowAdmin(false);
           }}
           onClose={() => setShowAdmin(false)}
+          onImportInitialPlan={() => {
+            // Bootstrap from wiki: training program + diet plan + body log baseline.
+            const newWorkoutData: WorkoutData = {
+              ...workoutData,
+              trainingProgram: INITIAL_PLAN_PROGRAM,
+            };
+            const newDietData: DietData = {
+              ...dietData,
+              ...INITIAL_PLAN_DIET_DATA,
+              // Merge bodyLogs: append the baseline rather than replacing existing entries.
+              bodyLogs: [
+                ...(dietData.bodyLogs || []),
+                ...(INITIAL_PLAN_DIET_DATA.bodyLogs || []),
+              ],
+              // Merge nutritionData: keep existing foods/logs, only adopt new macroTargets.
+              // Otherwise import would wipe the user's saved foods and daily logs.
+              nutritionData: {
+                // Spread first so fields the import doesn't manage (e.g. the recipe
+                // builder's ingredient selection) survive re-importing the plan.
+                ...(dietData.nutritionData ?? {}),
+                savedFoods: dietData.nutritionData?.savedFoods ?? [],
+                dailyLogs: dietData.nutritionData?.dailyLogs ?? [],
+                macroTargets: (INITIAL_PLAN_DIET_DATA as any).nutritionData?.macroTargets
+                  ?? dietData.nutritionData?.macroTargets
+                  ?? null,
+              },
+            };
+            setWorkoutData(newWorkoutData);
+            setDietData(newDietData);
+            syncToFirebase(stats, activities, undefined, newDietData, newWorkoutData);
+            setShowAdmin(false);
+            alert('Wiki plan 已載入！打開 Workout 看 Today\'s Plan，或 Diet 看 baseline。');
+          }}
         />
       )}
 
@@ -2065,7 +2412,9 @@ const App: React.FC = () => {
           dietData={dietData}
           onSave={(data) => {
             setWorkoutData(data);
-            syncToFirebase(stats, activities, undefined, undefined, data);
+            // 回傳 promise，讓 WorkoutPanel 能等待雲端確認再顯示「已存檔」。
+            // handled:true = 由該面板的存檔彈窗負責顯示結果，這裡不再 alert。
+            return syncToFirebase(stats, activities, undefined, undefined, data, undefined, { handled: true });
           }}
           onWorkoutXP={handleWorkoutXP}
           onClose={() => setShowWorkout(false)}

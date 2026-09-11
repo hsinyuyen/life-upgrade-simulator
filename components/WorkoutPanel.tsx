@@ -1,31 +1,124 @@
 
 import React, { useState, useMemo, useCallback, useRef, useEffect } from 'react';
+import { localDateStr } from '../utils/date';
 import {
   WorkoutData, WorkoutSession, Exercise, ExerciseSet, BodyPart, BODY_PARTS,
   DietData, SavedExercise, WorkoutRoutine, TrainingPhase, ExerciseType,
   TrainingCycle, E1RMEntry, TrainingProgram, ProgramDay, IterationLog,
   EXERCISE_TIER_CONFIG, PHASE_CONFIG,
-  CardioSession, CardioType, RecoveryScore,
-} from '../types';
+  CardioSession, CardioType, RecoveryScore, ProgramExercise,
+  ProgramTemplate, ProgramReview, SaveResult } from '../types';
 import { geminiService, STAContext } from '../services/geminiService';
-import { trainingEngine } from '../services/trainingEngine';
+import { trainingEngine, parseRepRange } from '../services/trainingEngine';
+import { WEEKLY_CARDIO_SCHEDULE, getTodayCardioPlan, BUILTIN_PROGRAM_TEMPLATES } from '../data/initialPlan';
+import { WeeklyReportModal } from './WeeklyReportModal';
 import {
   X, Plus, Minus, Dumbbell, Trophy, MessageCircle,
   Send, Loader2, ChevronDown, ChevronUp, Trash2,
   Flame, Star, Clock, BarChart3, Zap, Search, Save, BookOpen,
   TrendingUp, AlertTriangle, Target, Calendar, Play, CheckCircle2,
-  Heart, Timer, Activity
+  Heart, Timer, Activity, ClipboardCheck
 } from 'lucide-react';
 
 interface WorkoutPanelProps {
   workoutData: WorkoutData;
   dietData: DietData;
-  onSave: (data: WorkoutData) => void;
+  onSave: (data: WorkoutData) => void | Promise<SaveResult>;
   onWorkoutXP: (xp: number, workoutData?: WorkoutData) => void; // callback to add Health XP
   onClose: () => void;
 }
 
+// 'coach' = AI 課表設計器（由 PLAN 分頁的「Design a Program」進入，不在分頁列）。
+// 原本的 'reviews' 分頁沒有對應的內容區塊，點了是空白頁，已移除。
 type Tab = 'log' | 'plan' | 'history' | 'cardio' | 'coach';
+
+// Coach reviews — manually updated each week with feedback from cowork coach.
+// Future enhancement: store these in workoutData.coachReviews and add an "Add Review" modal.
+interface CoachReview {
+  week: number;
+  dateRange: string;
+  grade: 'A' | 'B' | 'C' | 'D';
+  headline?: string;
+  sections: Array<{ title: string; body: string; severity: 'green' | 'amber' | 'red' }>;
+  nextWeekActions?: string[];
+}
+
+const COACH_REVIEWS: CoachReview[] = [
+  {
+    week: 2,
+    dateRange: '2026-05-11 ~ 2026-05-18',
+    grade: 'B',
+    headline: '訓練量沒崩 + 飲食校準到位，但體重停滯 → 真實 TDEE ≈ 2350（比預估低 300）',
+    sections: [
+      {
+        title: '✅ 飲食熱量幾乎完美達標',
+        body: '平均 2187 kcal (目標 2200，差 −13)。蛋白質 159g (目標 175，差 −16)。對比上週的 1844 大幅修正。',
+        severity: 'green',
+      },
+      {
+        title: '⚠️ 體重停滯 + 飢餓升高 = TDEE 估高了',
+        body: '兩週合計掉 0.6 kg / 14 天 → 真實 TDEE 約 2346 kcal/天，不是原本估的 2660。原因：你 NEAT 比預估低（久坐族常見）。',
+        severity: 'amber',
+      },
+      {
+        title: '⚠️ 訓練感覺從 4 降到 3，飢餓從 3 升到 4',
+        body: '訓練量沒掉但主觀感受變差 — 是赤字累積的訊號。需要把熱量補回赤字內，或拉 NEAT 避免飢餓持續惡化。',
+        severity: 'amber',
+      },
+      {
+        title: '⚠️ 兩個直覺解都不對',
+        body: '你想「加 cardio」或「改飲食模式」— 兩個都不該做。加 cardio 會疊加訓練疲勞；改 IF / keto 解決不了根因（TDEE 估高 + NEAT 沒拉）。正解是拉走路 NEAT。',
+        severity: 'red',
+      },
+      {
+        title: 'Bench Press 觸發 Double Progression',
+        body: '連續 3 次 80kg × 6 = 計畫觸發條件命中。下次（5/25）加重到 82.5kg × 4 啟動新循環。',
+        severity: 'green',
+      },
+    ],
+    nextWeekActions: [
+      '熱量維持 2200（不加不減）',
+      '蛋白質補到 175g — 晚餐後加希臘優格 200g + 杏仁醬 1 匙（解決睡前餓 + 補蛋白）',
+      '每天走 8000-10000 步（不加 cardio，靠 NEAT 拉熱量）',
+      '訓練穩 4 練（不衝 5）',
+      'Bench 5/25 加重到 82.5kg × 4',
+    ],
+  },
+  {
+    week: 1,
+    dateRange: '2026-05-04 ~ 2026-05-11',
+    grade: 'A',
+    headline: '執行紀律極強（5 訓 + 7 飲食紀錄），但赤字過大 −31%（不是計畫的 −15%）',
+    sections: [
+      {
+        title: '🚨 熱量赤字超過計畫一倍',
+        body: '平均 1844 kcal vs 目標 2200（缺 356）。從 TDEE 2660 → 1844 = 真實赤字 −31%。長期會撞肌肉量損失 + 訓練表現滑坡 + 心情崩。',
+        severity: 'red',
+      },
+      {
+        title: '🚨 蛋白質不達標',
+        body: '140g vs 目標 175g (缺 35g)。蛋白質 < 1.6g/kg 在赤字下保肌率掉到 60-70%。原計畫的「訓練後乳清 1 匙」本週沒執行。',
+        severity: 'red',
+      },
+      {
+        title: '⚠️ Cardio 少做 1 次',
+        body: '週六沒做。但週二的「上坡走路 3.5km/h 坡度 20% × 30min」強度抓得很好 — 那就是 Zone 2。',
+        severity: 'amber',
+      },
+      {
+        title: '✅ 紀錄完整度滿分',
+        body: '訓練 5 次、飲食 7/7 天、體組成 6 次量測 — 對第 1 週來說執行紀律 A。',
+        severity: 'green',
+      },
+    ],
+    nextWeekActions: [
+      '熱量回到 2200（加訓前點心花生醬 + 晚餐白米 1.5→2 碗）',
+      '蛋白質達 175g（至少做到訓後乳清 1 匙）',
+      'Cardio 補回 2 次',
+    ],
+  },
+];
+
 
 export const WorkoutPanel: React.FC<WorkoutPanelProps> = ({ workoutData, dietData, onSave, onWorkoutXP, onClose }) => {
   // Keep a ref to the latest onSave so async callbacks (AI iteration) never use stale closure
@@ -45,7 +138,7 @@ export const WorkoutPanel: React.FC<WorkoutPanelProps> = ({ workoutData, dietDat
 
   // Current workout builder
   const [selectedParts, setSelectedParts] = useState<BodyPart[]>([]);
-  const [exercises, setExercises] = useState<{ name: string; sets: ExerciseSet[] }[]>([]);
+  const [exercises, setExercises] = useState<{ name: string; sets: ExerciseSet[]; notes?: string; prescription?: string; supersetGroup?: string }[]>([]);
   const [currentExName, setCurrentExName] = useState('');
   const [workoutNotes, setWorkoutNotes] = useState('');
   const [showExerciseForm, setShowExerciseForm] = useState(false);
@@ -78,6 +171,43 @@ export const WorkoutPanel: React.FC<WorkoutPanelProps> = ({ workoutData, dietDat
 
   // Training Program
   const [trainingProgram, setTrainingProgram] = useState<TrainingProgram | undefined>(workoutData.trainingProgram);
+  // Program template library + which template is currently active.
+  const [programTemplates, setProgramTemplates] = useState<ProgramTemplate[]>(workoutData.programTemplates ?? []);
+  const [activeTemplateId, setActiveTemplateId] = useState<string | null>(workoutData.activeProgramTemplateId ?? null);
+  // Exercise history modal: which exercise's weight/rep history to show.
+  const [historyExercise, setHistoryExercise] = useState<string | null>(null);
+  // 完成訓練的存檔狀態彈窗：等雲端確認寫入完成才讓使用者關閉。
+  const [saveStatus, setSaveStatus] = useState<
+    { state: 'saving' | 'slow' | 'ok' | 'error'; detail?: string } | null
+  >(null);
+  // Review modal: which template we're rating + the draft rating/comment.
+  const [reviewTarget, setReviewTarget] = useState<ProgramTemplate | null>(null);
+  const [reviewRating, setReviewRating] = useState(5);
+  const [reviewComment, setReviewComment] = useState('');
+  // Adaptive Execution: 'A' = full-effort day, 'B' = medium, 'C' = survival.
+  // Only filters today's plan view & loadPlanToday — does NOT mutate the program itself.
+  const [tierMode, setTierMode] = useState<'A' | 'B' | 'C'>('A');
+  // Weekly report modal (one-click export of last 7 days for coach review)
+  const [showWeeklyReport, setShowWeeklyReport] = useState(false);
+
+  // Map an exercise to its tier (default fallback by exerciseType when undefined).
+  const tierFor = (ex: ProgramExercise): 'core' | 'standard' | 'optional' => {
+    if (ex.tier) return ex.tier;
+    if (ex.exerciseType === 'Primary') return 'standard';
+    if (ex.exerciseType === 'Isolation') return 'optional';
+    return 'standard';
+  };
+
+  // Filter exercises by current Tier mode:
+  //   A = all (full day)
+  //   B = core + standard (skip optional)
+  //   C = core only (survival day)
+  const filterByTier = (items: ProgramExercise[] | undefined): ProgramExercise[] => {
+    const safe = items ?? [];
+    if (tierMode === 'A') return safe;
+    if (tierMode === 'B') return safe.filter(e => tierFor(e) !== 'optional');
+    return safe.filter(e => tierFor(e) === 'core'); // C
+  };
 
   // AI Coach unified state
   const [pendingProgram, setPendingProgram] = useState<TrainingProgram | undefined>();
@@ -103,9 +233,98 @@ export const WorkoutPanel: React.FC<WorkoutPanelProps> = ({ workoutData, dietDat
     setTrainingProgram(workoutData.trainingProgram);
   }, [workoutData.trainingProgram]);
 
+  // Sync template library from parent when it changes.
+  React.useEffect(() => {
+    if (workoutData.programTemplates) setProgramTemplates(workoutData.programTemplates);
+    if (workoutData.activeProgramTemplateId !== undefined) setActiveTemplateId(workoutData.activeProgramTemplateId);
+  }, [workoutData.programTemplates, workoutData.activeProgramTemplateId]);
+
+  // Seed the library once, on first mount, when the account has no templates yet.
+  // Starts from the built-ins; if a program is already running, register it as the
+  // active template (matched by name to a built-in, else stored as a custom entry).
+  const seededRef = useRef(false);
+  React.useEffect(() => {
+    if (seededRef.current) return;
+    if ((workoutData.programTemplates?.length ?? 0) > 0) { seededRef.current = true; return; }
+    seededRef.current = true;
+
+    const seed: ProgramTemplate[] = BUILTIN_PROGRAM_TEMPLATES.map(t => ({ ...t, reviews: [...t.reviews] }));
+    let activeId: string | null = null;
+    const running = workoutData.trainingProgram;
+    if (running) {
+      const match = seed.find(t => t.program.name === running.name || t.program.splitType === running.splitType);
+      if (match) {
+        match.program = running;                       // keep the in-progress instance
+        match.lastActivatedAt = running.createdAt;
+        activeId = match.id;
+      } else {
+        const custom: ProgramTemplate = {
+          id: `tpl-custom-${running.id}`,
+          name: running.name,
+          source: 'custom',
+          createdAt: running.createdAt || Date.now(),
+          program: running,
+          reviews: [],
+          lastActivatedAt: running.createdAt,
+        };
+        seed.unshift(custom);
+        activeId = custom.id;
+      }
+    }
+    setProgramTemplates(seed);
+    setActiveTemplateId(activeId);
+    onSave({ ...workoutData, programTemplates: seed, activeProgramTemplateId: activeId });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Defense against stale-state bug (same fix applied to DietPanel earlier):
+  // When parent's workoutData changes and has MORE data than our local state,
+  // adopt parent's. Otherwise keep local (avoids feedback loop on local edits).
+  React.useEffect(() => {
+    const parentLen = workoutData.sessions?.length ?? 0;
+    if (parentLen >= sessions.length && workoutData.sessions) setSessions(workoutData.sessions);
+  }, [workoutData.sessions]);
+  React.useEffect(() => {
+    const parentLen = workoutData.cardioSessions?.length ?? 0;
+    if (parentLen >= cardioSessions.length && workoutData.cardioSessions) setCardioSessions(workoutData.cardioSessions);
+  }, [workoutData.cardioSessions]);
+  React.useEffect(() => {
+    const parentLen = workoutData.savedExercises?.length ?? 0;
+    if (parentLen >= savedExercises.length && workoutData.savedExercises) setSavedExercises(workoutData.savedExercises);
+  }, [workoutData.savedExercises]);
+  React.useEffect(() => {
+    const parentLen = workoutData.routines?.length ?? 0;
+    if (parentLen >= routines.length && workoutData.routines) setRoutines(workoutData.routines);
+  }, [workoutData.routines]);
+  React.useEffect(() => {
+    const parentKeys = Object.keys(workoutData.exerciseE1RMs ?? {}).length;
+    if (parentKeys >= Object.keys(exerciseE1RMs).length && workoutData.exerciseE1RMs) setExerciseE1RMs(workoutData.exerciseE1RMs);
+  }, [workoutData.exerciseE1RMs]);
+  React.useEffect(() => {
+    const parentKeys = Object.keys(workoutData.exercisePRs ?? {}).length;
+    if (parentKeys >= Object.keys(exercisePRs).length && workoutData.exercisePRs) setExercisePRs(workoutData.exercisePRs);
+  }, [workoutData.exercisePRs]);
+
   React.useEffect(() => {
     trainingEngine.setPhase(currentCycle.phase);
   }, [currentCycle.phase]);
+
+  // PRs are fully derivable from the session history, so rebuild them whenever
+  // they disagree with what the sessions actually say. This repairs records
+  // written by older builds that stored session volume (e.g. 4000) in a field
+  // that now holds e1RM (~124) — a mismatch that froze the PR permanently,
+  // since bestE1RM could never exceed a volume figure again.
+  React.useEffect(() => {
+    if (sessions.length === 0) return;
+    const rebuilt = trainingEngine.recomputePRsFromSessions(sessions);
+    const drifted = Object.keys(rebuilt).some(k => exercisePRs[k] !== rebuilt[k]);
+    if (!drifted) return;
+    // Keep PRs for exercises the sessions no longer cover; correct the rest.
+    const merged = { ...exercisePRs, ...rebuilt };
+    console.log('[WorkoutPanel] Rebuilt exercise PRs from session history', merged);
+    setExercisePRs(merged);
+    onSaveRef.current({ ...workoutData, exercisePRs: merged });
+  }, [sessions]);
 
   const overallFatigue = useMemo(
     () => trainingEngine.getOverallFatigue(sessions),
@@ -134,8 +353,8 @@ export const WorkoutPanel: React.FC<WorkoutPanelProps> = ({ workoutData, dietDat
   // Get next uncompleted program day
   const nextProgramDay = useMemo(() => {
     if (!trainingProgram) return null;
-    for (const week of trainingProgram.weeks) {
-      for (const day of week.days) {
+    for (const week of (trainingProgram.weeks ?? [])) {
+      for (const day of (week.days ?? [])) {
         if (!day.completed) return { week: week.weekNumber, day };
       }
     }
@@ -144,8 +363,8 @@ export const WorkoutPanel: React.FC<WorkoutPanelProps> = ({ workoutData, dietDat
 
   const programProgress = useMemo(() => {
     if (!trainingProgram) return null;
-    const totalDays = trainingProgram.weeks.reduce((s, w) => s + w.days.length, 0);
-    const completedDays = trainingProgram.weeks.reduce((s, w) => s + w.days.filter(d => d.completed).length, 0);
+    const totalDays = (trainingProgram.weeks ?? []).reduce((s, w) => s + (w.days?.length ?? 0), 0);
+    const completedDays = (trainingProgram.weeks ?? []).reduce((s, w) => s + (w.days?.filter(d => d.completed).length ?? 0), 0);
     return { totalDays, completedDays, pct: totalDays > 0 ? Math.round((completedDays / totalDays) * 100) : 0 };
   }, [trainingProgram]);
 
@@ -210,7 +429,7 @@ export const WorkoutPanel: React.FC<WorkoutPanelProps> = ({ workoutData, dietDat
     }
   }, [exercises, selectedParts, workoutNotes]);
 
-  const getTodayStr = () => new Date().toISOString().split('T')[0];
+  const getTodayStr = () => localDateStr();
 
   // Toggle body part
   const toggleBodyPart = (part: BodyPart) => {
@@ -258,7 +477,7 @@ export const WorkoutPanel: React.FC<WorkoutPanelProps> = ({ workoutData, dietDat
     setRoutines(newRoutines);
     setRoutineName('');
     setShowSaveRoutine(false);
-    onSave({ sessions, exercisePRs, savedExercises, routines: newRoutines, currentCycle, exerciseE1RMs, trainingProgram });
+    onSave({ ...workoutData, sessions, exercisePRs, savedExercises, routines: newRoutines, currentCycle, exerciseE1RMs, trainingProgram, programTemplates, activeProgramTemplateId: activeTemplateId });
   };
 
   // Load a routine template
@@ -275,7 +494,7 @@ export const WorkoutPanel: React.FC<WorkoutPanelProps> = ({ workoutData, dietDat
   const deleteRoutine = (id: string) => {
     const newRoutines = routines.filter(r => r.id !== id);
     setRoutines(newRoutines);
-    onSave({ sessions, exercisePRs, savedExercises, routines: newRoutines, currentCycle, exerciseE1RMs, trainingProgram });
+    onSave({ ...workoutData, sessions, exercisePRs, savedExercises, routines: newRoutines, currentCycle, exerciseE1RMs, trainingProgram, programTemplates, activeProgramTemplateId: activeTemplateId });
   };
 
   // Remove exercise
@@ -319,16 +538,66 @@ export const WorkoutPanel: React.FC<WorkoutPanelProps> = ({ workoutData, dietDat
     });
   };
 
-  const getSuggestion = (exerciseName: string) => {
-    const exType = exerciseTypes[exerciseName.toLowerCase()] || 'Primary';
+  /**
+   * Rep range for an exercise. The plan's targetReps is the single source of
+   * truth; the exercise tier only decides the weight increment, never the reps.
+   * Returns null when training freestyle with no plan target.
+   */
+  const repRangeFor = (exerciseName: string, targetReps?: string): [number, number] | null => {
+    const fromSet = parseRepRange(targetReps);
+    if (fromSet) return fromSet;
+    const planned = trainingProgram?.weeks
+      .flatMap(w => w.days)
+      .flatMap(d => d.exercises)
+      .find(pe => pe.name.toLowerCase() === exerciseName.toLowerCase());
+    return parseRepRange(planned?.targetReps);
+  };
+
+  const getSuggestion = (exerciseName: string, targetReps?: string) => {
+    // Increment tier comes from exerciseType. Prefer the user's saved/toggled type,
+    // then fall back to the program's exerciseType, then Primary — otherwise an
+    // isolation move not yet in the map would suggest +2.5kg instead of +1kg.
+    const key = exerciseName.toLowerCase();
+    const planned = trainingProgram?.weeks
+      .flatMap(w => w.days).flatMap(d => d.exercises)
+      .find(pe => pe.name.toLowerCase() === key);
+    const exType = exerciseTypes[key] || planned?.exerciseType || 'Primary';
     const history = trainingEngine.getLastExerciseHistory(exerciseName, sessions, overallFatigue);
     if (!history) return null;
-    return trainingEngine.getNextStep(exType, history);
+    return trainingEngine.getNextStep(exType, history, repRangeFor(exerciseName, targetReps));
+  };
+
+  /**
+   * Per-exercise history across all past sessions (newest first) for the click-to-
+   * inspect view: each session's working weight, per-set weight×reps, best e1RM.
+   */
+  const getExerciseHistory = (exerciseName: string) => {
+    const key = exerciseName.toLowerCase();
+    return sessions
+      .filter(s => s.exercises.some(e => e.name.toLowerCase() === key))
+      .sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0))
+      .map(s => {
+        const ex = s.exercises.find(e => e.name.toLowerCase() === key)!;
+        const logged = ex.sets.filter(st => st.weight > 0 && st.reps > 0);
+        const topWeight = logged.length ? Math.max(...logged.map(st => st.weight)) : 0;
+        const bestE1RM = trainingEngine.getBestE1RM(ex.sets);
+        const volume = ex.sets.reduce((sum, st) => sum + st.weight * st.reps, 0);
+        return { date: s.date, timestamp: s.timestamp, sets: ex.sets, topWeight, bestE1RM, volume };
+      });
   };
 
   // Complete workout session
   const completeWorkout = async () => {
-    if (exercises.length === 0 || selectedParts.length === 0) return;
+    if (exercises.length === 0 || selectedParts.length === 0) {
+      console.warn('[completeWorkout] 中止：沒有動作或沒選部位', {
+        exercises: exercises.length, selectedParts: selectedParts.length,
+      });
+      return;
+    }
+    console.log('[completeWorkout] 開始存檔', {
+      動作數: exercises.length,
+      下一個計畫日: nextProgramDay ? `W${nextProgramDay.week} D${nextProgramDay.day.dayNumber} ${nextProgramDay.day.label}` : '無',
+    });
 
     const newPRs = { ...exercisePRs };
     const newE1RMs = { ...exerciseE1RMs };
@@ -363,6 +632,9 @@ export const WorkoutPanel: React.FC<WorkoutPanelProps> = ({ workoutData, dietDat
         totalVolume,
         xpEarned: exerciseXP,
         isPR,
+        notes: ex.notes,
+        prescription: ex.prescription,
+        supersetGroup: ex.supersetGroup,
       };
     });
 
@@ -452,7 +724,33 @@ export const WorkoutPanel: React.FC<WorkoutPanelProps> = ({ workoutData, dietDat
       exerciseE1RMs: newE1RMs,
       trainingProgram: updatedProgram,
     };
-    onSave(newData);
+    const doneDays = (newData.trainingProgram?.weeks ?? []).flatMap(w => w.days).filter(d => d.completed).length;
+    console.log('[completeWorkout] 送出存檔', { sessions: newData.sessions?.length, 已完成天數: doneDays });
+
+    // 等雲端真的確認寫入才報「完成」。以前這裡是送出就不管，
+    // 使用者看到畫面關掉就以為存好了，實際上可能整筆沒寫進去。
+    setSaveStatus({ state: 'saving' });
+    const slowTimer = setTimeout(
+      () => setSaveStatus(prev => (prev?.state === 'saving' ? { state: 'slow' } : prev)),
+      8000
+    );
+    try {
+      const result = await onSave(newData);
+      clearTimeout(slowTimer);
+      if (result && result.ok === false) {
+        setSaveStatus({ state: 'error', detail: result.reason });
+        return;   // 保留輸入內容，讓使用者可以重試
+      }
+      setSaveStatus({
+        state: 'ok',
+        detail: `訓練紀錄 ${newData.sessions?.length} 筆 · 課表已完成 ${doneDays} 天`,
+      });
+    } catch (err: any) {
+      clearTimeout(slowTimer);
+      setSaveStatus({ state: 'error', detail: String(err?.message || err) });
+      return;
+    }
+
     onWorkoutXP(totalXP, newData);
 
     setSelectedParts([]);
@@ -501,19 +799,142 @@ export const WorkoutPanel: React.FC<WorkoutPanelProps> = ({ workoutData, dietDat
     setTrainingProgram(prog);
     setPendingProgram(undefined);
     setUnifiedChatHistory(prev => [...prev, { role: 'assistant', text: '✅ Program saved and activated!' }]);
+    // Register an AI-designed program in the library and mark it active, so it
+    // shows up in the 範本庫 alongside the built-ins ("可新增").
+    const tpl: ProgramTemplate = {
+      id: `tpl-ai-${prog.id}`,
+      name: prog.name,
+      source: 'ai',
+      createdAt: Date.now(),
+      program: prog,
+      reviews: [],
+      lastActivatedAt: Date.now(),
+    };
+    const newTemplates = [tpl, ...programTemplates];
+    setProgramTemplates(newTemplates);
+    setActiveTemplateId(tpl.id);
     const newData: WorkoutData = {
+      ...workoutData,
       sessions, exercisePRs, savedExercises, routines,
       currentCycle, exerciseE1RMs, trainingProgram: prog,
+      programTemplates: newTemplates, activeProgramTemplateId: tpl.id,
     };
     onSave(newData);
   };
 
+  // ===== Program template library actions =====
+
+  const persistTemplates = (
+    templates: ProgramTemplate[],
+    activeId: string | null,
+    prog: TrainingProgram | undefined,
+  ) => {
+    setProgramTemplates(templates);
+    setActiveTemplateId(activeId);
+    setTrainingProgram(prog);
+    onSave({
+      ...workoutData,
+      sessions, exercisePRs, savedExercises, routines, currentCycle, exerciseE1RMs,
+      trainingProgram: prog,
+      programTemplates: templates,
+      activeProgramTemplateId: activeId,
+    });
+  };
+
+  /** Deep-copy a template's program into a fresh run (progress reset to W1D1). */
+  const activateTemplate = (tpl: ProgramTemplate) => {
+    if (trainingProgram && activeTemplateId && activeTemplateId !== tpl.id) {
+      if (!confirm(`目前正在執行「${programTemplates.find(t => t.id === activeTemplateId)?.name ?? '一份計畫'}」。\n開始執行「${tpl.name}」會中止目前的計畫並從第 1 週第 1 天重新開始。\n\n確定切換？`)) return;
+    }
+    const fresh: TrainingProgram = {
+      ...JSON.parse(JSON.stringify(tpl.program)),
+      id: `prog-${tpl.id}-${Date.now()}`,
+      createdAt: Date.now(),
+      currentWeek: 1,
+      currentDayInWeek: 1,
+      iterationCount: 0,
+      weeks: (tpl.program.weeks || []).map(w => ({
+        ...w,
+        days: w.days.map(d => ({ ...d, completed: false, completedAt: undefined, completedSessionId: undefined })),
+      })),
+    };
+    const templates = programTemplates.map(t =>
+      t.id === tpl.id ? { ...t, lastActivatedAt: Date.now(), stoppedAt: undefined } : t
+    );
+    persistTemplates(templates, tpl.id, fresh);
+    setActiveTab('plan');
+  };
+
+  /** Terminate the active program (progress cleared; template definition kept). */
+  const stopActiveProgram = () => {
+    const name = programTemplates.find(t => t.id === activeTemplateId)?.name ?? '目前計畫';
+    if (!confirm(`確定中止「${name}」？\n目前這輪的完成進度會清空（範本本身保留，之後可再重新開始）。`)) return;
+    const templates = programTemplates.map(t =>
+      t.id === activeTemplateId ? { ...t, stoppedAt: Date.now() } : t
+    );
+    persistTemplates(templates, null, undefined);
+  };
+
+  /** Save the currently-running program as a new custom template. */
+  const saveCurrentAsTemplate = () => {
+    if (!trainingProgram) return;
+    const name = prompt('把目前執行中的計畫存成新範本，命名：', `${trainingProgram.name} (副本)`);
+    if (!name) return;
+    const tpl: ProgramTemplate = {
+      id: `tpl-custom-${Date.now()}`,
+      name: name.trim(),
+      source: 'custom',
+      createdAt: Date.now(),
+      program: JSON.parse(JSON.stringify(trainingProgram)),
+      reviews: [],
+    };
+    persistTemplates([tpl, ...programTemplates], activeTemplateId, trainingProgram);
+  };
+
+  const submitReview = () => {
+    if (!reviewTarget) return;
+    const review: ProgramReview = {
+      id: `rev-${Date.now()}`,
+      timestamp: Date.now(),
+      rating: Math.min(5, Math.max(1, reviewRating)),
+      comment: reviewComment.trim(),
+    };
+    const templates = programTemplates.map(t =>
+      t.id === reviewTarget.id ? { ...t, reviews: [review, ...t.reviews] } : t
+    );
+    persistTemplates(templates, activeTemplateId, trainingProgram);
+    setReviewTarget(null);
+    setReviewComment('');
+    setReviewRating(5);
+  };
+
+  const avgRating = (t: ProgramTemplate): number | null =>
+    t.reviews.length ? Math.round((t.reviews.reduce((s, r) => s + r.rating, 0) / t.reviews.length) * 10) / 10 : null;
+
   const loadPlanToday = () => {
     if (!nextProgramDay) return;
     const plan = nextProgramDay.day;
+    // Honor the Tier toggle: B skips optional, C keeps only core.
+    const filtered = filterByTier(plan.exercises);
+    if (filtered.length === 0) return;
     setSelectedParts(plan.bodyParts);
-    setExercises(plan.exercises.map((pe, i) => ({
+    // Carry the plan's exerciseType across. Without this every loaded exercise
+    // fell back to 'Primary', so the weight increment (and previously the whole
+    // rep range) came from the wrong tier.
+    setExerciseTypes(prev => {
+      const next = { ...prev };
+      for (const pe of filtered) {
+        if (pe.exerciseType) next[pe.name.toLowerCase()] = pe.exerciseType;
+      }
+      return next;
+    });
+    setExercises(filtered.map((pe) => ({
       name: pe.name,
+      // Carry the coach's operation cues into the active log so supersets /
+      // drop-sets / tempo notes stay visible while entering numbers.
+      notes: pe.notes,
+      prescription: pe.prescription,
+      supersetGroup: pe.supersetGroup,
       sets: Array.from({ length: pe.targetSets }, () => ({
         weight: pe.targetWeight || 0,
         reps: 0,
@@ -529,7 +950,7 @@ export const WorkoutPanel: React.FC<WorkoutPanelProps> = ({ workoutData, dietDat
   const handleAddCardio = () => {
     const session: CardioSession = {
       id: `cardio_${Date.now()}`,
-      date: new Date().toISOString().split('T')[0],
+      date: localDateStr(),
       timestamp: Date.now(),
       type: cardioForm.type,
       activity: cardioForm.activity || cardioForm.type,
@@ -556,7 +977,7 @@ export const WorkoutPanel: React.FC<WorkoutPanelProps> = ({ workoutData, dietDat
     const readiness = Math.round(((sleepQuality * 0.3) + (energyLevel * 0.25) + ((10 - muscleSoreness) * 0.25) + ((10 - stressLevel) * 0.2)) * 10) / 10;
     const score: RecoveryScore = {
       id: `rec_${Date.now()}`,
-      date: new Date().toISOString().split('T')[0],
+      date: localDateStr(),
       timestamp: Date.now(),
       sleepHours, sleepQuality, muscleSoreness, energyLevel, stressLevel,
       overallReadiness: readiness,
@@ -572,7 +993,6 @@ export const WorkoutPanel: React.FC<WorkoutPanelProps> = ({ workoutData, dietDat
     { key: 'plan', label: 'PLAN', icon: <BookOpen size={14} /> },
     { key: 'history', label: 'HISTORY', icon: <BarChart3 size={14} /> },
     { key: 'cardio', label: 'CARDIO', icon: <Activity size={14} /> },
-    { key: 'coach', label: 'AI', icon: <MessageCircle size={14} /> },
   ];
 
   return (
@@ -719,8 +1139,24 @@ export const WorkoutPanel: React.FC<WorkoutPanelProps> = ({ workoutData, dietDat
 
             {/* Iteration Notification - moved inline, also shown as floating */}
 
+            {/* Quick action: Weekly Report */}
+            <button
+              onClick={() => setShowWeeklyReport(true)}
+              className="w-full py-2.5 bg-violet-600/15 hover:bg-violet-600/25 border border-violet-500/30 rounded-xl text-violet-300 text-sm font-bold transition-all flex items-center justify-center gap-2"
+            >
+              📊 Generate Weekly Report (本週覆盤)
+            </button>
+
             {/* Today's Plan Card */}
-            {trainingProgram && nextProgramDay && (
+            {trainingProgram && nextProgramDay && (() => {
+              const visibleExercises = filterByTier(nextProgramDay.day.exercises);
+              const totalCount = nextProgramDay.day.exercises.length;
+              const tierLabels = {
+                A: { label: 'A · Full', desc: '所有動作', color: 'bg-violet-600 text-white border-violet-500' },
+                B: { label: 'B · Medium', desc: '主菜 + 部分補強', color: 'bg-amber-500 text-white border-amber-400' },
+                C: { label: 'C · Survival', desc: '只做核心動作', color: 'bg-rose-500 text-white border-rose-400' },
+              } as const;
+              return (
               <div className="bg-slate-900/60 border border-violet-500/20 rounded-2xl p-4 space-y-3">
                 <div className="flex items-center justify-between">
                   <h3 className="font-game text-sm text-violet-400 flex items-center gap-1.5">
@@ -730,32 +1166,134 @@ export const WorkoutPanel: React.FC<WorkoutPanelProps> = ({ workoutData, dietDat
                     Week {nextProgramDay.week} — {nextProgramDay.day.label}
                   </span>
                 </div>
+
+                {/* Tier toggle (Adaptive Execution: A/B/C day modes) */}
+                <div className="flex items-center gap-1 bg-slate-950/60 border border-white/10 rounded-xl p-1">
+                  {(['A', 'B', 'C'] as const).map(t => (
+                    <button
+                      key={t}
+                      onClick={() => setTierMode(t)}
+                      className={`flex-1 px-2 py-1.5 text-xs font-bold rounded-lg border transition-all ${
+                        tierMode === t
+                          ? tierLabels[t].color
+                          : 'border-transparent text-slate-400 hover:text-white'
+                      }`}
+                      title={tierLabels[t].desc}
+                    >
+                      {tierLabels[t].label}
+                    </button>
+                  ))}
+                </div>
+                <div className="text-xs text-slate-500 -mt-1">
+                  {tierLabels[tierMode].desc} · 顯示 {visibleExercises.length}/{totalCount} 動作
+                </div>
+
                 <div className="flex flex-wrap gap-1.5 mb-1">
-                  {nextProgramDay.day.bodyParts.map(bp => (
+                  {(nextProgramDay.day.bodyParts ?? []).map(bp => (
                     <span key={bp} className="text-xs bg-violet-500/10 border border-violet-500/20 text-violet-300 px-2 py-0.5 rounded-full">
                       {BODY_PARTS.find(b => b.key === bp)?.emoji} {bp}
                     </span>
                   ))}
                 </div>
                 <div className="space-y-1.5">
-                  {nextProgramDay.day.exercises.map((pe, i) => (
-                    <div key={i} className="flex items-center justify-between text-xs text-slate-300 bg-slate-800/40 rounded-lg px-3 py-1.5">
-                      <span className="font-medium">{pe.name}</span>
-                      <span className="text-slate-500">
-                        {pe.targetSets}s x {pe.targetReps} @RPE{pe.targetRPE}
-                        {pe.targetWeight ? ` ${pe.targetWeight}kg` : ''}
-                      </span>
+                  {visibleExercises.map((pe, i) => {
+                    const prev = visibleExercises[i - 1];
+                    const next = visibleExercises[i + 1];
+                    const inSuperset = !!pe.supersetGroup;
+                    const groupStart = inSuperset && prev?.supersetGroup !== pe.supersetGroup;
+                    const groupCont = inSuperset && prev?.supersetGroup === pe.supersetGroup;
+                    return (
+                    <div key={i} className={`text-xs text-slate-300 bg-slate-800/40 rounded-lg px-3 py-1.5 ${inSuperset ? 'border-l-2 border-cyan-500/50 ml-1' : ''} ${groupCont ? 'mt-0.5' : ''}`}>
+                      {groupStart && (
+                        <div className="text-[10px] font-game text-cyan-300 mb-1 flex items-center gap-1">
+                          <span className="bg-cyan-500/15 px-1.5 py-0.5 rounded">超級組 {pe.supersetGroup}</span>
+                          <span className="text-slate-500">背對背執行</span>
+                        </div>
+                      )}
+                      <div className="flex items-center justify-between">
+                        <span className="font-medium flex items-center gap-1.5">
+                          {pe.name}
+                          <span className={`text-[10px] px-1.5 py-0.5 rounded ${
+                            tierFor(pe) === 'core' ? 'bg-rose-500/15 text-rose-300' :
+                            tierFor(pe) === 'standard' ? 'bg-amber-500/15 text-amber-300' :
+                            'bg-slate-700/40 text-slate-400'
+                          }`}>{tierFor(pe)}</span>
+                        </span>
+                        <span className="text-slate-500 whitespace-nowrap">
+                          {pe.targetSets}s x {pe.targetReps} @RPE{pe.targetRPE}
+                          {pe.targetWeight ? ` ${pe.targetWeight}kg` : ''}
+                        </span>
+                      </div>
+                      {pe.prescription && (
+                        <div className="text-[11px] text-emerald-300/90 mt-1 leading-snug">📋 {pe.prescription}</div>
+                      )}
+                      {pe.notes && (
+                        <div className="text-[11px] text-slate-400 mt-0.5 leading-snug">💡 {pe.notes}</div>
+                      )}
                     </div>
-                  ))}
+                    );
+                  })}
+                  {visibleExercises.length === 0 && (
+                    <div className="text-xs text-slate-500 italic px-3 py-2">
+                      Tier C 模式下這天無核心動作 — 可跳過或做 1 組你想練的部位。
+                    </div>
+                  )}
                 </div>
                 <button
                   onClick={loadPlanToday}
-                  className="w-full py-2 bg-violet-600 hover:bg-violet-500 text-white text-sm font-bold rounded-xl transition-all flex items-center justify-center gap-2"
+                  disabled={visibleExercises.length === 0}
+                  className="w-full py-2 bg-violet-600 hover:bg-violet-500 disabled:bg-slate-700 disabled:cursor-not-allowed text-white text-sm font-bold rounded-xl transition-all flex items-center justify-center gap-2"
                 >
-                  <Play size={14} /> Load This Plan
+                  <Play size={14} /> Load Tier {tierMode} Plan
                 </button>
               </div>
-            )}
+              );
+            })()}
+
+            {/* Cardio Schedule — Zone 2 plan, separate from trainingProgram */}
+            {WEEKLY_CARDIO_SCHEDULE.length > 0 && (() => {
+              const todayDow = new Date().getDay();
+              const todayCardio = getTodayCardioPlan();
+              return (
+                <div className="bg-slate-900/60 border border-cyan-500/20 rounded-2xl p-4 space-y-3">
+                  <div className="flex items-center justify-between">
+                    <h3 className="font-game text-sm text-cyan-400 flex items-center gap-1.5">
+                      <Activity size={14} /> THIS WEEK'S CARDIO
+                    </h3>
+                    {todayCardio && (
+                      <span className="text-xs text-cyan-300 bg-cyan-500/15 px-2 py-0.5 rounded-full">今天是 cardio 日</span>
+                    )}
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    {WEEKLY_CARDIO_SCHEDULE.map(c => {
+                      const dowLabels = ['日', '一', '二', '三', '四', '五', '六'];
+                      const isToday = c.dayOfWeek === todayDow;
+                      return (
+                        <div key={c.dayOfWeek} className={`rounded-xl p-3 border ${isToday ? 'bg-cyan-500/10 border-cyan-500/40' : 'bg-slate-800/40 border-white/5'}`}>
+                          <div className="text-xs font-bold text-slate-300 mb-1">週{dowLabels[c.dayOfWeek]} · {c.label}</div>
+                          <div className="text-xs text-slate-500">{c.durationMin} 分 · {c.intensity.split(' · ')[2] || c.intensity}</div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                  {todayCardio && (
+                    <div className="text-xs text-slate-400 bg-slate-950/40 rounded-lg p-2 space-y-1">
+                      <div className="font-bold text-cyan-300">今日選項：</div>
+                      {todayCardio.options.map((opt, i) => (
+                        <div key={i}>· {opt}</div>
+                      ))}
+                      <div className="text-slate-500 italic mt-1">{todayCardio.notes}</div>
+                    </div>
+                  )}
+                  <button
+                    onClick={() => setActiveTab('cardio')}
+                    className="w-full py-2 bg-cyan-600/20 hover:bg-cyan-600/30 border border-cyan-500/30 rounded-xl text-cyan-300 text-sm font-bold transition-all flex items-center justify-center gap-2"
+                  >
+                    {todayCardio ? <>Log Today's Cardio <Activity size={14} /></> : <>Cardio Tab <Activity size={14} /></>}
+                  </button>
+                </div>
+              );
+            })()}
 
             {/* Body Part Tags */}
             <div className="bg-slate-900/60 border border-white/10 rounded-2xl p-4 space-y-3">
@@ -895,19 +1433,30 @@ export const WorkoutPanel: React.FC<WorkoutPanelProps> = ({ workoutData, dietDat
               </div>
 
               {exercises.map((ex, exIdx) => {
-                const prevBest = exercisePRs[ex.name.toLowerCase()] || 0;
+                // PR is best e1RM, matching what completeWorkout stores. Comparing
+                // today's volume against a stored e1RM (as this did) mixed units
+                // and made the badge disagree with the saved result.
+                const prevBestE1RM = exercisePRs[ex.name.toLowerCase()] || 0;
                 const currentVolume = ex.sets.reduce((s, set) => s + (set.weight * set.reps), 0);
-                const isPR = currentVolume > prevBest && prevBest > 0;
-                const exType = exerciseTypes[ex.name.toLowerCase()] || 'Primary';
                 const bestE1RM = trainingEngine.getBestE1RM(ex.sets);
-                const suggestion = getSuggestion(ex.name);
+                const isPR = bestE1RM > prevBestE1RM && prevBestE1RM > 0;
+                const exType = exerciseTypes[ex.name.toLowerCase()] || 'Primary';
+                const planRange = repRangeFor(ex.name, ex.sets[0]?.targetReps);
+                const suggestion = getSuggestion(ex.name, ex.sets[0]?.targetReps);
 
                 return (
                   <div key={exIdx} className="bg-slate-900/60 border border-white/10 rounded-2xl p-4 space-y-3">
                     <div className="flex items-center justify-between">
                       <div className="flex items-center gap-2 flex-wrap">
                         <Dumbbell size={16} className="text-rose-400" />
-                        <span className="font-bold text-white text-base">{ex.name}</span>
+                        <button
+                          onClick={() => setHistoryExercise(ex.name)}
+                          className="font-bold text-white text-base hover:text-sky-300 transition-colors flex items-center gap-1 group"
+                          title="查看此動作的歷史重量 / 次數"
+                        >
+                          {ex.name}
+                          <BarChart3 size={13} className="text-slate-500 group-hover:text-sky-400" />
+                        </button>
                         {isPR && (
                           <span className="bg-yellow-500/20 border border-yellow-500/30 text-yellow-400 text-xs px-2 py-0.5 rounded-full font-game flex items-center gap-1">
                             <Trophy size={10} /> PR!
@@ -923,13 +1472,21 @@ export const WorkoutPanel: React.FC<WorkoutPanelProps> = ({ workoutData, dietDat
                               : 'bg-cyan-500/15 border-cyan-500/30 text-cyan-300'
                           }`}
                         >
-                          {EXERCISE_TIER_CONFIG[exType].label} ({EXERCISE_TIER_CONFIG[exType].repRange.join('-')})
+                          {EXERCISE_TIER_CONFIG[exType].label} (+{EXERCISE_TIER_CONFIG[exType].increment}kg)
                         </button>
                       </div>
                       <button onClick={() => removeExercise(exIdx)} className="text-slate-600 hover:text-red-400 p-1">
                         <Trash2 size={16} />
                       </button>
                     </div>
+
+                    {/* Superset group tag */}
+                    {ex.supersetGroup && (
+                      <div className="text-[11px] font-game text-cyan-300 flex items-center gap-1">
+                        <span className="bg-cyan-500/15 px-1.5 py-0.5 rounded">超級組 {ex.supersetGroup}</span>
+                        <span className="text-slate-500">與同組動作背對背執行</span>
+                      </div>
+                    )}
 
                     {/* Target from program plan */}
                     {ex.sets[0]?.targetReps && (
@@ -942,10 +1499,20 @@ export const WorkoutPanel: React.FC<WorkoutPanelProps> = ({ workoutData, dietDat
                       </div>
                     )}
 
+                    {/* Coach prescription (compound / drop sets) + operation notes */}
+                    {ex.prescription && (
+                      <div className="text-xs text-emerald-300/90 bg-emerald-500/5 border border-emerald-500/20 rounded-lg px-2.5 py-1.5 leading-snug">
+                        📋 {ex.prescription}
+                      </div>
+                    )}
+                    {ex.notes && (
+                      <div className="text-xs text-slate-400 leading-snug">💡 {ex.notes}</div>
+                    )}
+
                     {/* Volume + e1RM info */}
                     <div className="flex items-center gap-3 text-xs text-slate-400 flex-wrap">
-                      <span>Volume: <span className={`font-bold ${isPR ? 'text-yellow-400' : 'text-white'}`}>{currentVolume}</span></span>
-                      {prevBest > 0 && <span>Best: <span className="text-slate-300">{prevBest}</span></span>}
+                      <span>Volume: <span className="font-bold text-white">{currentVolume}</span></span>
+                      {prevBestE1RM > 0 && <span>PR e1RM: <span className={`font-bold ${isPR ? 'text-yellow-400' : 'text-slate-300'}`}>{prevBestE1RM}kg</span></span>}
                       <span>Sets: <span className="text-white font-bold">{ex.sets.length}</span></span>
                       {bestE1RM > 0 && (
                         <span className="flex items-center gap-0.5">
@@ -967,7 +1534,7 @@ export const WorkoutPanel: React.FC<WorkoutPanelProps> = ({ workoutData, dietDat
                           : 'bg-slate-800/60 border-white/5 text-slate-400'
                       }`}>
                         <span className="font-bold">{suggestion.action}:</span>{' '}
-                        {suggestion.weight}kg x {suggestion.reps} reps
+                        {suggestion.weight}kg{suggestion.reps ? ` x ${suggestion.reps} reps` : ''}
                         {suggestion.sets != null && ` (${suggestion.sets} sets)`}
                         <span className="text-slate-500 ml-1">— {suggestion.reason}</span>
                       </div>
@@ -977,11 +1544,17 @@ export const WorkoutPanel: React.FC<WorkoutPanelProps> = ({ workoutData, dietDat
                       <div className="grid grid-cols-[28px_1fr_1fr_52px_28px] gap-1.5 items-center text-xs text-slate-500 font-game px-1">
                         <span className="text-center">#</span>
                         <span>WEIGHT</span>
-                        <span>REPS</span>
+                        <span>REPS {planRange && <span className="ml-1 text-slate-600 normal-case">(target {planRange[0]}-{planRange[1]})</span>}</span>
                         <span className="text-center">RPE</span>
                         <span></span>
                       </div>
-                      {ex.sets.map((set, setIdx) => (
+                      {ex.sets.map((set, setIdx) => {
+                        // Only flag reps against the plan's target. Flagging them
+                        // against the tier range marked every rep red whenever the
+                        // plan and the (defaulted) tier disagreed.
+                        const repsOutOfRange = planRange != null && set.reps > 0
+                          && (set.reps < planRange[0] || set.reps > planRange[1]);
+                        return (
                         <div key={setIdx} className="grid grid-cols-[28px_1fr_1fr_52px_28px] gap-1.5 items-center">
                           <span className="text-xs text-slate-500 font-bold text-center">{setIdx + 1}</span>
                           <input
@@ -995,8 +1568,9 @@ export const WorkoutPanel: React.FC<WorkoutPanelProps> = ({ workoutData, dietDat
                             type="number"
                             value={set.reps || ''}
                             onChange={(e) => updateSet(exIdx, setIdx, 'reps', parseInt(e.target.value) || 0)}
-                            placeholder="0"
-                            className="bg-slate-950 border border-white/10 rounded-lg px-2 py-2 text-white text-sm w-full focus:outline-none focus:ring-1 ring-rose-500/50 placeholder:text-slate-600"
+                            placeholder={planRange ? `${planRange[0]}-${planRange[1]}` : 'reps'}
+                            title={repsOutOfRange ? `Outside plan target ${planRange![0]}-${planRange![1]}` : undefined}
+                            className={`bg-slate-950 border rounded-lg px-2 py-2 text-sm w-full focus:outline-none focus:ring-1 placeholder:text-slate-600 ${repsOutOfRange ? 'border-amber-500/40 text-amber-300 ring-amber-500/50' : 'border-white/10 text-white ring-rose-500/50'}`}
                           />
                           <input
                             type="number"
@@ -1015,7 +1589,8 @@ export const WorkoutPanel: React.FC<WorkoutPanelProps> = ({ workoutData, dietDat
                             <Minus size={14} />
                           </button>
                         </div>
-                      ))}
+                        );
+                      })}
                     </div>
 
                     <button
@@ -1102,9 +1677,10 @@ export const WorkoutPanel: React.FC<WorkoutPanelProps> = ({ workoutData, dietDat
                   <span className="text-xs text-slate-400">Total sets: <span className="text-white font-bold">{exercises.reduce((s, e) => s + e.sets.length, 0)}</span></span>
                   <span className="text-xs text-slate-400">Est. XP: <span className="text-emerald-400 font-bold">
                     +{exercises.reduce((total, ex) => {
-                      const vol = ex.sets.reduce((s, set) => s + (set.weight * set.reps), 0);
+                      // Must mirror completeWorkout's e1RM comparison, not volume.
+                      const bestE1RM = trainingEngine.getBestE1RM(ex.sets);
                       const prev = exercisePRs[ex.name.toLowerCase()] || 0;
-                      const isPR = vol > prev && prev > 0;
+                      const isPR = bestE1RM > prev && prev > 0;
                       return total + (isPR ? Math.round(ex.sets.length * 1.5) : ex.sets.length);
                     }, 0)} Health XP
                   </span></span>
@@ -1125,12 +1701,92 @@ export const WorkoutPanel: React.FC<WorkoutPanelProps> = ({ workoutData, dietDat
         {/* ===== PLAN TAB ===== */}
         {activeTab === 'plan' && (
           <div className="space-y-3">
+            {/* ===== 計畫範本庫 ===== */}
+            <div className="bg-slate-900/60 border border-white/10 rounded-2xl p-4 space-y-3">
+              <div className="flex items-center justify-between">
+                <h3 className="font-game text-base text-cyan-300 flex items-center gap-1.5">
+                  <BookOpen size={16} /> 計畫範本庫
+                </h3>
+                {trainingProgram && (
+                  <button
+                    onClick={saveCurrentAsTemplate}
+                    className="text-xs text-slate-400 hover:text-cyan-300 font-game flex items-center gap-1 border border-slate-700 hover:border-cyan-500/40 rounded-lg px-2 py-1 transition-all"
+                    title="把目前執行中的計畫另存為新範本"
+                  >
+                    <Save size={12} /> 存目前為範本
+                  </button>
+                )}
+              </div>
+
+              {programTemplates.length === 0 ? (
+                <p className="text-xs text-slate-500 italic py-2">範本庫尚未初始化，重新整理頁面即可載入內建範本。</p>
+              ) : (
+                <div className="space-y-2">
+                  {programTemplates.map(tpl => {
+                    const isActive = tpl.id === activeTemplateId;
+                    const rating = avgRating(tpl);
+                    const sourceLabel = tpl.source === 'builtin' ? '內建' : tpl.source === 'ai' ? 'AI' : '自建';
+                    return (
+                      <div key={tpl.id} className={`rounded-xl border p-3 space-y-2 ${isActive ? 'border-emerald-500/40 bg-emerald-500/5' : 'border-white/10 bg-slate-800/40'}`}>
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className="font-bold text-white text-sm">{tpl.name}</span>
+                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-700/50 text-slate-300">{sourceLabel}</span>
+                              {isActive
+                                ? <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 font-game">執行中</span>
+                                : tpl.stoppedAt
+                                  ? <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-700/40 text-slate-400">已中止</span>
+                                  : <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-700/40 text-slate-400">未啟用</span>}
+                            </div>
+                            <div className="text-[11px] text-slate-500 mt-0.5">
+                              {tpl.program.splitType} · {tpl.program.daysPerWeek}天/週 · {tpl.program.totalWeeks}週 · {tpl.program.phase}
+                            </div>
+                            {rating != null && (
+                              <div className="flex items-center gap-1 mt-1 text-[11px] text-amber-300">
+                                {[1,2,3,4,5].map(n => (
+                                  <Star key={n} size={11} className={n <= Math.round(rating) ? 'fill-amber-400 text-amber-400' : 'text-slate-600'} />
+                                ))}
+                                <span className="text-slate-400 ml-1">{rating} · {tpl.reviews.length} 則評價</span>
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          {isActive ? (
+                            <button
+                              onClick={stopActiveProgram}
+                              className="text-xs font-game px-3 py-1.5 rounded-lg bg-rose-500/15 border border-rose-500/30 text-rose-300 hover:bg-rose-500/25 transition-all"
+                            >中止</button>
+                          ) : (
+                            <button
+                              onClick={() => activateTemplate(tpl)}
+                              className="text-xs font-game px-3 py-1.5 rounded-lg bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 hover:bg-emerald-500/25 transition-all flex items-center gap-1"
+                            ><Play size={12} /> 開始執行</button>
+                          )}
+                          <button
+                            onClick={() => { setReviewTarget(tpl); setReviewRating(5); setReviewComment(''); }}
+                            className="text-xs font-game px-3 py-1.5 rounded-lg bg-amber-500/10 border border-amber-500/30 text-amber-300 hover:bg-amber-500/20 transition-all flex items-center gap-1"
+                          ><Star size={12} /> 輸入評價</button>
+                        </div>
+                        {tpl.reviews.length > 0 && tpl.reviews[0].comment && (
+                          <div className="text-[11px] text-slate-400 border-t border-white/5 pt-1.5 leading-snug">
+                            💬 {tpl.reviews[0].comment}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
             {!trainingProgram ? (
               <div className="bg-slate-900/60 border border-white/10 rounded-2xl p-6 text-center space-y-3">
                 <BookOpen size={32} className="text-slate-600 mx-auto" />
-                <p className="text-sm text-slate-400">No training program yet.</p>
+                <p className="text-sm text-slate-400">目前沒有執行中的計畫 — 從上方範本庫「開始執行」一份,或用 AI 設計。</p>
                 <button
-                  onClick={() => { setActiveTab('coach'); setCoachMode('design'); }}
+                  onClick={() => setActiveTab('coach')}
                   className="px-4 py-2 bg-violet-600 hover:bg-violet-500 text-white text-sm font-bold rounded-xl transition-all"
                 >
                   Design a Program
@@ -1172,10 +1828,62 @@ export const WorkoutPanel: React.FC<WorkoutPanelProps> = ({ workoutData, dietDat
                   {trainingProgram.aiNotes && (
                     <p className="text-xs text-slate-500 italic">{trainingProgram.aiNotes}</p>
                   )}
+                  {/* Rewind progress — emergency tool to roll back if PLAN jumped ahead */}
+                  <div className="pt-2 flex justify-end">
+                    <button
+                      onClick={() => {
+                        const input = prompt(
+                          '回退進度到哪一格？輸入 "週,日" (例如 3,4 表示「W3 D4 為下一個 NEXT，之前全部 completed、之後全部清空」)',
+                          `${trainingProgram.currentWeek},${trainingProgram.currentDayInWeek}`
+                        );
+                        if (!input) return;
+                        const m = input.trim().match(/^(\d+)\s*[,，]\s*(\d+)$/);
+                        if (!m) { alert('格式錯誤，應為 "週,日"，例如 3,4'); return; }
+                        const cutW = parseInt(m[1], 10);
+                        const cutD = parseInt(m[2], 10);
+                        if (cutW < 1 || cutW > trainingProgram.totalWeeks || cutD < 1) {
+                          alert(`週次必須在 1~${trainingProgram.totalWeeks}、日必須 >= 1`); return;
+                        }
+                        const newWeeks = trainingProgram.weeks.map(w => ({
+                          ...w,
+                          days: w.days.map(d => {
+                            const shouldBeCompleted =
+                              w.weekNumber < cutW || (w.weekNumber === cutW && d.dayNumber < cutD);
+                            if (shouldBeCompleted) {
+                              return { ...d, completed: true, completedAt: d.completedAt || Date.now() };
+                            }
+                            return { ...d, completed: false, completedAt: undefined, completedSessionId: undefined };
+                          }),
+                        }));
+                        // Count what we're changing for the confirm
+                        const before = trainingProgram.weeks.flatMap(w => w.days).filter(d => d.completed).length;
+                        const after = newWeeks.flatMap(w => w.days).filter(d => d.completed).length;
+                        if (!confirm(
+                          `回退到 W${cutW} D${cutD}\n` +
+                          `→ 已完成天數：${before} → ${after}\n` +
+                          `→ 下一個 NEXT 會變成 W${cutW} D${cutD}\n\n` +
+                          `確定？(已儲存在 Firestore 會自動產生 backup)`
+                        )) return;
+                        let calcWeek = trainingProgram.totalWeeks;
+                        let calcDay = 1;
+                        for (const w of newWeeks) {
+                          const idx = w.days.findIndex(d => !d.completed);
+                          if (idx >= 0) { calcWeek = w.weekNumber; calcDay = idx + 1; break; }
+                        }
+                        const updated = { ...trainingProgram, weeks: newWeeks, currentWeek: calcWeek, currentDayInWeek: calcDay };
+                        setTrainingProgram(updated);
+                        onSave({ ...workoutData, sessions, exercisePRs, savedExercises, routines, currentCycle, exerciseE1RMs, trainingProgram: updated });
+                      }}
+                      className="text-xs text-slate-500 hover:text-amber-300 px-2 py-1 border border-slate-700 hover:border-amber-500/40 rounded-lg transition-all"
+                      title="緊急回退進度（PLAN 跳格時用）"
+                    >
+                      ↺ Rewind progress…
+                    </button>
+                  </div>
                 </div>
 
                 {/* Full Week-by-Week Plan */}
-                {trainingProgram.weeks.map(week => (
+                {(trainingProgram.weeks ?? []).map(week => (
                   <div key={week.weekNumber} className="bg-slate-900/60 border border-white/10 rounded-2xl overflow-hidden">
                     {/* Week Header */}
                     <div className={`px-4 py-2.5 flex items-center justify-between border-b border-white/5 ${week.isDeload ? 'bg-amber-500/10' : 'bg-slate-800/40'}`}>
@@ -1188,14 +1896,14 @@ export const WorkoutPanel: React.FC<WorkoutPanelProps> = ({ workoutData, dietDat
                       <div className="flex items-center gap-2">
                         <span className="text-xs text-slate-500">{week.volumeLevel}</span>
                         <span className="text-xs text-slate-600">
-                          {week.days.filter(d => d.completed).length}/{week.days.length}
+                          {(week.days ?? []).filter(d => d.completed).length}/{(week.days ?? []).length}
                         </span>
                       </div>
                     </div>
 
                     {/* Days */}
                     <div className="divide-y divide-white/5">
-                      {week.days.map(day => {
+                      {(week.days ?? []).map(day => {
                         const isNext = nextProgramDay && nextProgramDay.week === week.weekNumber && nextProgramDay.day.dayNumber === day.dayNumber;
                         return (
                           <div key={day.dayNumber} className={`px-4 py-3 space-y-2 ${day.completed ? 'opacity-60' : ''} ${isNext ? 'bg-violet-500/5 border-l-2 border-violet-500' : ''}`}>
@@ -1211,9 +1919,32 @@ export const WorkoutPanel: React.FC<WorkoutPanelProps> = ({ workoutData, dietDat
                                 </span>
                                 {isNext && <span className="text-xs bg-violet-500/20 text-violet-300 px-1.5 py-0.5 rounded">NEXT</span>}
                               </div>
-                              {!day.completed && (
+                              {!day.completed ? (
                                 <button
                                   onClick={() => {
+                                    // 防手滑跳格：必須二次確認，且強制檢查「不能越過上一個未完成日」。
+                                    const flatDays = trainingProgram.weeks.flatMap(w =>
+                                      (w.days || []).map(d => ({ week: w.weekNumber, day: d.dayNumber, completed: d.completed }))
+                                    );
+                                    const firstIncomplete = flatDays.find(x => !x.completed);
+                                    const isJump =
+                                      !!firstIncomplete &&
+                                      (firstIncomplete.week !== week.weekNumber || firstIncomplete.day !== day.dayNumber);
+                                    if (isJump) {
+                                      const ok = confirm(
+                                        `⚠️ 你正要把 W${week.weekNumber} ${day.label} 直接標完成，\n` +
+                                        `但 W${firstIncomplete.week} D${firstIncomplete.day} 還沒完成。\n\n` +
+                                        `確定要跳過前面那天嗎？通常這代表你誤點了。`
+                                      );
+                                      if (!ok) return;
+                                    } else {
+                                      const ok = confirm(
+                                        `把 W${week.weekNumber} ${day.label} 標記為已完成？\n` +
+                                        `⚠️ 這不會建立 workout session 紀錄，只是標完成。\n` +
+                                        `如果你今天有實際練，請改用首頁 "完成訓練" 流程。`
+                                      );
+                                      if (!ok) return;
+                                    }
                                     const newWeeks = trainingProgram.weeks.map(w => ({
                                       ...w,
                                       days: w.days.map(d =>
@@ -1236,6 +1967,33 @@ export const WorkoutPanel: React.FC<WorkoutPanelProps> = ({ workoutData, dietDat
                                 >
                                   Mark Done
                                 </button>
+                              ) : (
+                                <button
+                                  onClick={() => {
+                                    if (!confirm(`Unmark Week ${week.weekNumber} ${day.label}? 將會把這天還原成未完成，下一個 NEXT 會回到這天（如果是最早未完成的）。`)) return;
+                                    const newWeeks = trainingProgram.weeks.map(w => ({
+                                      ...w,
+                                      days: w.days.map(d =>
+                                        d.dayNumber === day.dayNumber && w.weekNumber === week.weekNumber
+                                          ? { ...d, completed: false, completedAt: undefined, completedSessionId: undefined }
+                                          : d
+                                      ),
+                                    }));
+                                    let calcWeek = trainingProgram.totalWeeks;
+                                    let calcDay = 1;
+                                    for (const w of newWeeks) {
+                                      const idx = w.days.findIndex(d => !d.completed);
+                                      if (idx >= 0) { calcWeek = w.weekNumber; calcDay = idx + 1; break; }
+                                    }
+                                    const updated = { ...trainingProgram, weeks: newWeeks, currentWeek: calcWeek, currentDayInWeek: calcDay };
+                                    setTrainingProgram(updated);
+                                    onSave({ ...workoutData, sessions, exercisePRs, savedExercises, routines, currentCycle, exerciseE1RMs, trainingProgram: updated });
+                                  }}
+                                  className="text-xs text-slate-500 hover:text-slate-300 px-2 py-1 border border-slate-600/30 rounded-lg transition-all"
+                                  title="把這天還原成未完成"
+                                >
+                                  ↺ Unmark
+                                </button>
                               )}
                             </div>
                             {/* Body parts */}
@@ -1248,21 +2006,39 @@ export const WorkoutPanel: React.FC<WorkoutPanelProps> = ({ workoutData, dietDat
                             </div>
                             {/* Exercises */}
                             <div className="space-y-1">
-                              {day.exercises.map((ex, ei) => (
-                                <div key={ei} className="flex items-center justify-between text-xs bg-slate-800/30 rounded-lg px-3 py-1.5">
-                                  <div className="flex items-center gap-2">
-                                    <span className={`w-1.5 h-1.5 rounded-full ${
-                                      ex.exerciseType === 'Primary' ? 'bg-red-400' :
-                                      ex.exerciseType === 'Secondary' ? 'bg-blue-400' : 'bg-green-400'
-                                    }`} />
-                                    <span className="text-slate-300">{ex.name}</span>
+                              {(day.exercises ?? []).map((ex, ei) => {
+                                const prevEx = day.exercises[ei - 1];
+                                const inSS = !!ex.supersetGroup;
+                                const ssStart = inSS && prevEx?.supersetGroup !== ex.supersetGroup;
+                                return (
+                                <div key={ei} className={`text-xs bg-slate-800/30 rounded-lg px-3 py-1.5 ${inSS ? 'border-l-2 border-cyan-500/50 ml-1' : ''}`}>
+                                  {ssStart && (
+                                    <div className="text-[10px] font-game text-cyan-300 mb-1">
+                                      <span className="bg-cyan-500/15 px-1.5 py-0.5 rounded">超級組 {ex.supersetGroup}</span>
+                                    </div>
+                                  )}
+                                  <div className="flex items-center justify-between">
+                                    <div className="flex items-center gap-2">
+                                      <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                                        ex.exerciseType === 'Primary' ? 'bg-red-400' :
+                                        ex.exerciseType === 'Secondary' ? 'bg-blue-400' : 'bg-green-400'
+                                      }`} />
+                                      <span className="text-slate-300">{ex.name}</span>
+                                    </div>
+                                    <span className="text-slate-500 tabular-nums whitespace-nowrap">
+                                      {ex.targetSets}s × {ex.targetReps} @RPE{ex.targetRPE}
+                                      {ex.targetWeight ? ` ${ex.targetWeight}kg` : ''}
+                                    </span>
                                   </div>
-                                  <span className="text-slate-500 tabular-nums">
-                                    {ex.targetSets}s × {ex.targetReps} @RPE{ex.targetRPE}
-                                    {ex.targetWeight ? ` ${ex.targetWeight}kg` : ''}
-                                  </span>
+                                  {ex.prescription && (
+                                    <div className="text-[11px] text-emerald-300/90 mt-1 leading-snug pl-3.5">📋 {ex.prescription}</div>
+                                  )}
+                                  {ex.notes && (
+                                    <div className="text-[11px] text-slate-400 mt-0.5 leading-snug pl-3.5">💡 {ex.notes}</div>
+                                  )}
                                 </div>
-                              ))}
+                                );
+                              })}
                             </div>
                           </div>
                         );
@@ -1399,6 +2175,30 @@ export const WorkoutPanel: React.FC<WorkoutPanelProps> = ({ workoutData, dietDat
             {/* Add Cardio Form */}
             {showAddCardio && (
               <div className="bg-slate-900/80 border border-white/10 rounded-2xl p-4 space-y-3">
+                {/* Quick prefill from wiki cardio plan */}
+                {(() => {
+                  const todayCardio = getTodayCardioPlan();
+                  const showPrefill = !!todayCardio || WEEKLY_CARDIO_SCHEDULE.length > 0;
+                  if (!showPrefill) return null;
+                  return (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const plan = todayCardio ?? WEEKLY_CARDIO_SCHEDULE[0];
+                        setCardioForm(f => ({
+                          ...f,
+                          type: 'LISS' as CardioType,
+                          activity: plan.options[0],
+                          duration: String(plan.durationMin),
+                          rpe: '6',
+                        }));
+                      }}
+                      className="w-full py-2 bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/30 rounded-lg text-cyan-300 text-xs font-bold transition-all"
+                    >
+                      ⚡ Load {todayCardio ? "Today's" : "This Week's"} Cardio Plan
+                    </button>
+                  );
+                })()}
                 {/* Type selector: LISS | HIIT | Conditioning | Sport */}
                 <div className="grid grid-cols-4 gap-1.5">
                   {(['LISS','HIIT','Conditioning','Sport'] as CardioType[]).map(t => (
@@ -1453,8 +2253,7 @@ export const WorkoutPanel: React.FC<WorkoutPanelProps> = ({ workoutData, dietDat
                     <div className={`w-10 h-10 rounded-full flex items-center justify-center text-sm font-bold ${
                       session.type === 'HIIT' ? 'bg-red-500/15 text-red-400' :
                       session.type === 'LISS' ? 'bg-green-500/15 text-green-400' :
-                      session.type === 'Conditioning' ? 'bg-orange-500/15 text-orange-400' :
-                      'bg-blue-500/15 text-blue-400'
+                      session.type === 'Conditioning' ? 'bg-orange-500/15 text-orange-400' :                      'bg-blue-500/15 text-blue-400'
                     }`}>
                       {session.type === 'HIIT' ? '\u26A1' : session.type === 'LISS' ? '\uD83C\uDFC3' : session.type === 'Conditioning' ? '\uD83D\uDD25' : '\u26BD'}
                     </div>
@@ -1629,6 +2428,198 @@ export const WorkoutPanel: React.FC<WorkoutPanelProps> = ({ workoutData, dietDat
           </div>
         )}
       </div>
+
+      {/* ===== 存檔狀態 modal：寫入雲端確認後才可關閉 ===== */}
+      {saveStatus && (
+        <div className="fixed inset-0 bg-black/80 z-[800] flex items-center justify-center p-4">
+          <div className="bg-slate-900 border border-white/10 rounded-2xl p-6 w-full max-w-xs text-center space-y-4">
+            {(saveStatus.state === 'saving' || saveStatus.state === 'slow') && (
+              <>
+                <Loader2 size={40} className="mx-auto text-violet-400 animate-spin" />
+                <div>
+                  <p className="font-game text-base text-white">儲存中…</p>
+                  <p className="text-xs text-slate-400 mt-1">正在寫入雲端，請勿關閉頁面</p>
+                </div>
+                {saveStatus.state === 'slow' && (
+                  <p className="text-[11px] text-amber-300 bg-amber-500/10 border border-amber-500/30 rounded-lg px-2.5 py-2 leading-snug">
+                    比預期久 —— 網路可能不穩。請保持頁面開啟，仍在等待雲端確認。
+                  </p>
+                )}
+              </>
+            )}
+
+            {saveStatus.state === 'ok' && (
+              <>
+                <CheckCircle2 size={40} className="mx-auto text-emerald-400" />
+                <div>
+                  <p className="font-game text-base text-emerald-300">已存進雲端</p>
+                  {saveStatus.detail && <p className="text-xs text-slate-400 mt-1">{saveStatus.detail}</p>}
+                </div>
+                <button
+                  onClick={() => setSaveStatus(null)}
+                  className="w-full py-2.5 bg-emerald-500 hover:bg-emerald-400 text-black text-sm font-bold rounded-xl transition-all"
+                >關閉</button>
+              </>
+            )}
+
+            {saveStatus.state === 'error' && (
+              <>
+                <AlertTriangle size={40} className="mx-auto text-rose-400" />
+                <div>
+                  <p className="font-game text-base text-rose-300">儲存失敗</p>
+                  <p className="text-xs text-slate-400 mt-1">這次的紀錄「沒有」存進雲端。</p>
+                  {saveStatus.detail && (
+                    <p className="text-[11px] text-rose-300/90 bg-rose-500/10 border border-rose-500/30 rounded-lg px-2.5 py-2 mt-2 text-left leading-snug break-words">
+                      {saveStatus.detail}
+                    </p>
+                  )}
+                  <p className="text-[11px] text-slate-500 mt-2">輸入的內容還留著，可以直接重試。</p>
+                </div>
+                <div className="flex gap-2">
+                  <button
+                    onClick={() => setSaveStatus(null)}
+                    className="flex-1 py-2.5 border border-white/15 text-slate-300 text-sm font-bold rounded-xl hover:bg-white/5 transition-all"
+                  >關閉</button>
+                  <button
+                    onClick={() => { setSaveStatus(null); completeWorkout(); }}
+                    className="flex-1 py-2.5 bg-violet-600 hover:bg-violet-500 text-white text-sm font-bold rounded-xl transition-all"
+                  >重試</button>
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* ===== 動作歷史 modal ===== */}
+      {historyExercise && (() => {
+        const hist = getExerciseHistory(historyExercise);
+        const e1rms = hist.map(h => h.bestE1RM).filter(v => v > 0);
+        const maxE1RM = e1rms.length ? Math.max(...e1rms) : 0;
+        const bestEver = maxE1RM;
+        return (
+          <div className="fixed inset-0 bg-black/70 z-[700] flex items-center justify-center p-4" onClick={() => setHistoryExercise(null)}>
+            <div className="bg-slate-900 border border-white/10 rounded-2xl p-5 w-full max-w-md max-h-[80vh] flex flex-col" onClick={e => e.stopPropagation()}>
+              <div className="flex items-center justify-between mb-3">
+                <h3 className="font-game text-base text-sky-300 flex items-center gap-1.5">
+                  <BarChart3 size={16} /> {historyExercise}
+                </h3>
+                <button onClick={() => setHistoryExercise(null)} className="text-slate-500 hover:text-white"><X size={20} /></button>
+              </div>
+
+              {hist.length === 0 ? (
+                <p className="text-sm text-slate-400 py-6 text-center">尚無歷史紀錄 —— 完成一次訓練後這裡就會出現重量 / 次數變化。</p>
+              ) : (
+                <>
+                  {/* Summary */}
+                  <div className="flex items-center gap-3 text-xs mb-3 flex-wrap">
+                    <span className="text-slate-400">紀錄 <span className="text-white font-bold">{hist.length}</span> 次</span>
+                    {bestEver > 0 && <span className="text-slate-400">最佳 e1RM <span className="text-sky-400 font-bold">{bestEver}kg</span></span>}
+                    <span className="text-slate-400">最近上重 <span className="text-white font-bold">{hist[0].topWeight}kg</span></span>
+                  </div>
+
+                  {/* e1RM sparkline (oldest→newest, left→right) */}
+                  {e1rms.length >= 2 && (
+                    <div className="flex items-end gap-1 h-14 mb-3 px-1">
+                      {[...hist].reverse().map((h, i) => {
+                        const pct = maxE1RM > 0 ? Math.max(6, Math.round((h.bestE1RM / maxE1RM) * 100)) : 0;
+                        const isMax = h.bestE1RM === maxE1RM && h.bestE1RM > 0;
+                        return (
+                          <div key={i} className="flex-1 flex flex-col justify-end items-center" title={`${h.date}: e1RM ${h.bestE1RM}kg`}>
+                            <div className={`w-full rounded-t ${isMax ? 'bg-sky-400' : 'bg-sky-500/40'}`} style={{ height: `${pct}%` }} />
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {/* Per-session list, newest first */}
+                  <div className="overflow-y-auto space-y-2 pr-1">
+                    {hist.map((h, i) => {
+                      const prev = hist[i + 1];
+                      const e1rmDelta = prev && prev.bestE1RM > 0 && h.bestE1RM > 0 ? Math.round((h.bestE1RM - prev.bestE1RM) * 10) / 10 : null;
+                      return (
+                        <div key={i} className="bg-slate-800/50 border border-white/5 rounded-xl px-3 py-2">
+                          <div className="flex items-center justify-between text-xs mb-1">
+                            <span className="text-slate-300 font-bold">{h.date}</span>
+                            <span className="flex items-center gap-2">
+                              {h.bestE1RM > 0 && (
+                                <span className="text-sky-400">e1RM {h.bestE1RM}kg
+                                  {e1rmDelta != null && e1rmDelta !== 0 && (
+                                    <span className={e1rmDelta > 0 ? 'text-emerald-400' : 'text-rose-400'}> {e1rmDelta > 0 ? '↑' : '↓'}{Math.abs(e1rmDelta)}</span>
+                                  )}
+                                </span>
+                              )}
+                            </span>
+                          </div>
+                          <div className="flex flex-wrap gap-1">
+                            {h.sets.map((st, si) => (
+                              <span key={si} className="text-[11px] bg-slate-900/60 border border-white/5 rounded px-1.5 py-0.5 text-slate-300 tabular-nums">
+                                {st.weight}<span className="text-slate-500">kg×</span>{st.reps}
+                                {st.rpe ? <span className="text-amber-400/80"> @{st.rpe}</span> : ''}
+                              </span>
+                            ))}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </>
+              )}
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* ===== 計畫評價 modal ===== */}
+      {reviewTarget && (
+        <div className="fixed inset-0 bg-black/70 z-[700] flex items-center justify-center p-4" onClick={() => setReviewTarget(null)}>
+          <div className="bg-slate-900 border border-white/10 rounded-2xl p-5 w-full max-w-sm space-y-4" onClick={e => e.stopPropagation()}>
+            <div className="flex items-center justify-between">
+              <h3 className="font-game text-base text-amber-300 flex items-center gap-1.5"><Star size={16} /> 計畫評價</h3>
+              <button onClick={() => setReviewTarget(null)} className="text-slate-500 hover:text-white"><X size={20} /></button>
+            </div>
+            <p className="text-sm text-slate-300 font-bold">{reviewTarget.name}</p>
+            <div>
+              <div className="text-xs text-slate-400 mb-1.5 font-game">星等</div>
+              <div className="flex items-center gap-1">
+                {[1,2,3,4,5].map(n => (
+                  <button key={n} onClick={() => setReviewRating(n)} className="p-0.5">
+                    <Star size={26} className={n <= reviewRating ? 'fill-amber-400 text-amber-400' : 'text-slate-600 hover:text-slate-400'} />
+                  </button>
+                ))}
+                <span className="text-sm text-amber-300 ml-2 font-bold">{reviewRating}/5</span>
+              </div>
+            </div>
+            <div>
+              <div className="text-xs text-slate-400 mb-1.5 font-game">文字心得</div>
+              <textarea
+                value={reviewComment}
+                onChange={e => setReviewComment(e.target.value)}
+                placeholder="這份計畫的感受、痛點、成效…"
+                rows={4}
+                className="w-full bg-slate-800 border border-white/10 rounded-xl px-3 py-2 text-sm text-white placeholder-slate-600 focus:outline-none focus:border-amber-500/40 resize-none"
+              />
+            </div>
+            {reviewTarget.reviews.length > 0 && (
+              <div className="max-h-32 overflow-y-auto space-y-1.5 border-t border-white/5 pt-2">
+                <div className="text-[11px] text-slate-500 font-game">過往評價</div>
+                {reviewTarget.reviews.map(r => (
+                  <div key={r.id} className="text-[11px] text-slate-400">
+                    <span className="text-amber-400">{'★'.repeat(r.rating)}</span>
+                    <span className="text-slate-600">{'★'.repeat(5 - r.rating)}</span>
+                    {r.comment && <span className="ml-1.5">· {r.comment}</span>}
+                  </div>
+                ))}
+              </div>
+            )}
+            <button
+              onClick={submitReview}
+              className="w-full py-2.5 bg-amber-500 hover:bg-amber-400 text-black text-sm font-bold rounded-xl transition-all"
+            >儲存評價</button>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { X, Plus, Trash2, Save, AlertTriangle, Zap, Sparkles, Loader2 } from 'lucide-react';
+import { X, Plus, Trash2, Save, AlertTriangle, Zap, Sparkles, Loader2, Download } from 'lucide-react';
 import { QuestItem, Category } from '../types';
 import { geminiService } from '../services/geminiService';
 
@@ -7,9 +7,13 @@ interface AdminPanelProps {
   questItems: QuestItem[];
   onSave: (items: QuestItem[]) => void;
   onClose: () => void;
+  // Edward-specific: import the cut-phase plan + diet + body-log baseline from
+  // wiki/01_Workout/Plans/Current_Cycle.md and Current_Diet.md.
+  // If undefined, the import button is hidden.
+  onImportInitialPlan?: () => void;
 }
 
-export const AdminPanel: React.FC<AdminPanelProps> = ({ questItems, onSave, onClose }) => {
+export const AdminPanel: React.FC<AdminPanelProps> = ({ questItems, onSave, onClose, onImportInitialPlan }) => {
   const [isClosing, setIsClosing] = useState(false);
   const [items, setItems] = useState<QuestItem[]>([...questItems]);
   const [isAutoFilling, setIsAutoFilling] = useState(false);
@@ -89,6 +93,30 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ questItems, onSave, onCl
       </div>
 
       <div className="flex-1 overflow-y-auto space-y-4 pr-2">
+        {/* Wiki plan import (one-shot bootstrap) */}
+        {onImportInitialPlan && (
+          <div className="bg-violet-500/10 border border-violet-500/30 rounded-2xl p-4 space-y-2">
+            <h3 className="font-game text-sm text-violet-300 flex items-center gap-1.5">
+              <Download size={14} /> 匯入計畫
+            </h3>
+            <p className="text-xs text-slate-400 leading-relaxed">
+              一鍵載入 <span className="text-white">宥言 6 天分化課表</span> + <span className="text-white">2000 kcal 碳循環飲食</span>（訓練高碳 / 休息低碳）+ Body Log 基準。
+              <br /><span className="text-amber-400">會覆蓋現有的 Training Program 與 Diet Plan（飲食食物庫、每日紀錄、身體數據會保留）。</span>
+              <br /><span className="text-slate-500">※ 只想換訓練課表的話，用 Workout → 計畫範本庫「開始執行」即可，不必用這顆。</span>
+            </p>
+            <button
+              onClick={() => {
+                if (window.confirm('這會覆蓋你目前的 Training Program 與 Diet Plan（食物庫 / 每日紀錄 / 身體數據保留）。繼續嗎？')) {
+                  onImportInitialPlan();
+                }
+              }}
+              className="w-full py-2 bg-violet-600 hover:bg-violet-500 text-white text-sm font-bold rounded-xl transition-all flex items-center justify-center gap-2"
+            >
+              <Download size={14} /> 匯入宥言計畫 + 碳循環飲食
+            </button>
+          </div>
+        )}
+
         {/* Add New Item Form */}
         <div className="bg-white/5 rounded-2xl p-5 border border-white/10 space-y-3">
           <div className="flex justify-between items-center">

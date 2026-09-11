@@ -30,6 +30,9 @@ android/capacitor-cordova-android-plugins/build
 *.db
 *.xlsx
 
+# Stale Claude Code worktree copies (their .git pointers reference the old D: path)
+.claude/worktrees/
+
 # Editor directories and files
 .vscode/*
 !.vscode/extensions.json

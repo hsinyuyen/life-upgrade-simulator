@@ -1,6 +1,7 @@
 
 import React, { useState } from 'react';
 import { QuestItem, Activity, Category, UserStats } from '../types';
+import { localDateStr } from '../utils/date';
 import { 
   X, CheckCircle2, Zap, AlertTriangle, History, 
   Search, Plus, ChevronRight, Clock, Star,
@@ -33,7 +34,7 @@ export const QuestPanel: React.FC<QuestPanelProps> = ({
     setTimeout(onClose, 400);
   };
 
-  const getTodayStr = () => new Date().toISOString().split('T')[0];
+  const getTodayStr = () => localDateStr();
 
   const getEffectivePoints = (quest: QuestItem): number => {
     const counts = stats.dailyActivityCounts || {};

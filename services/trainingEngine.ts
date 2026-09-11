@@ -11,7 +11,8 @@ export type ProgressionAction = 'INCREASE_WEIGHT' | 'INCREASE_REPS' | 'MAINTAIN'
 export interface ProgressionSuggestion {
   action: ProgressionAction;
   weight: number;
-  reps: string;
+  /** Target rep range from the plan, or null when training without a plan. */
+  reps: string | null;
   sets?: number;
   deloadType?: DeloadType;
   reason: string;
@@ -20,9 +21,60 @@ export interface ProgressionSuggestion {
 export interface ExerciseHistory {
   weight: number;
   reps: number[];
-  avgRpe: number;
+  /** null when no RPE was logged — "unknown", never "effortless". */
+  avgRpe: number | null;
   sets: number;
   fatigueScore?: number;
+}
+
+/**
+ * Parse a plan's targetReps string into [min, max].
+ * Accepts "8", "8-12", "8–12", "8-12 each side", "AMRAP" (-> null).
+ * The plan is the single source of truth for rep ranges; exercise tiers only
+ * decide the weight increment.
+ */
+export function parseRepRange(targetReps?: string | null): [number, number] | null {
+  if (!targetReps) return null;
+  const m = String(targetReps).match(/(\d+)\s*(?:[-–—~]\s*(\d+))?/);
+  if (!m) return null;
+  const lo = parseInt(m[1], 10);
+  const hi = m[2] != null ? parseInt(m[2], 10) : lo;
+  if (!Number.isFinite(lo) || !Number.isFinite(hi) || lo <= 0 || hi < lo) return null;
+  return [lo, hi];
+}
+
+/** RPE assumed when nothing was logged — mid-effort, neither easy nor maximal. */
+const RPE_BASELINE = 7;
+
+/**
+ * Fatigue 0-10 from average RPE and weekly session count.
+ *
+ * Measures *excess* load, not absolute load. The previous formula was
+ * `(avgRpe/10)*7 + min(sessions/5, 1.5)*3`, which handed out 5.6 points for a
+ * perfectly normal RPE 8 and another 3.0 for training 5x/week — 8.6 total,
+ * above the `> 8` deload threshold. Ordinary hard training permanently read as
+ * "deload now". Here RPE 6 and 3 sessions/week are the zero point, and only
+ * genuinely excessive weeks approach 10.
+ */
+const clamp01 = (v: number) => Math.min(1, Math.max(0, v));
+
+/** Combine an intensity load and a volume load (both 0-1) into a 0-10 score. */
+const blendFatigue = (rpeLoad: number, volLoad: number) =>
+  Math.round(Math.min(10, rpeLoad * 6 + volLoad * 4) * 10) / 10;
+
+function fatigueFrom(avgRpe: number, sessionCount: number): number {
+  return blendFatigue(
+    clamp01((avgRpe - 6) / 4),        // RPE 6 -> 0, RPE 10 -> 1
+    clamp01((sessionCount - 3) / 4),  // 3 sessions/wk -> 0, 7 -> 1
+  );
+}
+
+/** Same shape per muscle group, where weekly hard sets stand in for frequency. */
+function fatigueFromSets(avgRpe: number, hardSets: number): number {
+  return blendFatigue(
+    clamp01((avgRpe - 6) / 4),
+    clamp01((hardSets - 10) / 12),    // 10 sets/wk -> 0, 22 -> 1
+  );
 }
 
 export class TrainingEngine {
@@ -54,55 +106,89 @@ export class TrainingEngine {
   }
 
   /**
-   * Rep-range-aware double progression.
-   * INCREASE_WEIGHT only when ALL working sets hit the top of the rep range.
+   * Double progression against the plan's rep range.
+   * INCREASE_WEIGHT only when ALL working sets hit the top of that range.
+   *
+   * `repRange` comes from the training plan's targetReps — the single source of
+   * truth. Pass null when training freestyle with no plan: progression then
+   * falls back to RPE alone rather than inventing a range from the exercise tier.
+   * The tier is consulted only for the weight increment (2.5kg vs 1kg).
    */
-  getNextStep(exerciseType: ExerciseType, history: ExerciseHistory): ProgressionSuggestion {
+  getNextStep(
+    exerciseType: ExerciseType,
+    history: ExerciseHistory,
+    repRange: [number, number] | null,
+  ): ProgressionSuggestion {
     const { weight, reps, avgRpe, sets, fatigueScore = 0 } = history;
     const tier = EXERCISE_TIER_CONFIG[exerciseType];
-    const [repMin, repMax] = tier.repRange;
+    const repsLabel = repRange ? `${repRange[0]}-${repRange[1]}` : null;
 
-    if (avgRpe >= 10 || fatigueScore > 8) {
+    if ((avgRpe != null && avgRpe >= 10) || fatigueScore > 8) {
       const dt = this.pickDeloadType(avgRpe, sets, fatigueScore);
-      return this.buildDeload(dt, weight, repMin, repMax, sets);
+      return this.buildDeload(dt, weight, repsLabel, sets);
     }
 
+    // No plan range — RPE is the only signal we have. Unknown RPE means we
+    // genuinely don't know, so hold rather than guess upward.
+    if (!repRange) {
+      if (avgRpe == null) {
+        return { action: 'MAINTAIN', weight, reps: null, reason: 'No rep target and no RPE logged — repeat and log RPE' };
+      }
+      if (avgRpe <= 7) {
+        return {
+          action: 'INCREASE_WEIGHT',
+          weight: Math.round((weight + tier.increment) * 10) / 10,
+          reps: null,
+          reason: `RPE ${avgRpe} — room to add weight`,
+        };
+      }
+      return { action: 'MAINTAIN', weight, reps: null, reason: `RPE ${avgRpe} — hold this weight` };
+    }
+
+    const [repMin, repMax] = repRange;
     const allSetsHitTop = reps.length > 0 && reps.every(r => r >= repMax);
-    if (allSetsHitTop && avgRpe <= 9) {
+    // Hitting the top of the range on every working set is objective evidence,
+    // so an unlogged RPE shouldn't block the increase — only a high one does.
+    if (allSetsHitTop && (avgRpe == null || avgRpe <= 9)) {
       return {
         action: 'INCREASE_WEIGHT',
-        weight: weight + tier.increment,
-        reps: `${repMin}-${repMax}`,
+        weight: Math.round((weight + tier.increment) * 10) / 10,
+        reps: repsLabel,
         reason: `All sets hit ${repMax} reps — increase weight`,
       };
     }
 
-    const avgReps = reps.reduce((a, b) => a + b, 0) / reps.length;
-    if (avgRpe <= 7 && avgReps < repMax) {
+    // Below the top of the range: adding reps IS the progression step. This no
+    // longer requires a low RPE — the old `avgRpe <= 7` gate silently passed
+    // whenever RPE was missing (it defaulted to 0) and blocked it otherwise.
+    const avgReps = reps.length > 0 ? reps.reduce((a, b) => a + b, 0) / reps.length : 0;
+    if (avgReps < repMax) {
       return {
         action: 'INCREASE_REPS',
         weight,
-        reps: `${repMin}-${repMax}`,
-        reason: `RPE low (${avgRpe}) — push towards ${repMax} reps per set`,
+        reps: repsLabel,
+        reason: avgRpe == null
+          ? `Push towards ${repMax} reps per set before adding weight`
+          : `RPE ${avgRpe} — push towards ${repMax} reps per set`,
       };
     }
 
     return {
       action: 'MAINTAIN',
       weight,
-      reps: `${repMin}-${repMax}`,
+      reps: repsLabel,
       reason: 'On track — continue progressive overload',
     };
   }
 
-  private pickDeloadType(avgRpe: number, sets: number, fatigue: number): DeloadType {
-    if (avgRpe >= 10 && sets > 4) return 'full';
+  private pickDeloadType(avgRpe: number | null, sets: number, fatigue: number): DeloadType {
+    if (avgRpe != null && avgRpe >= 10 && sets > 4) return 'full';
     if (sets >= 5) return 'volume';
     return 'intensity';
   }
 
   private buildDeload(
-    type: DeloadType, weight: number, repMin: number, repMax: number, sets: number
+    type: DeloadType, weight: number, reps: string | null, sets: number
   ): ProgressionSuggestion {
     // Correct deload strategy: keep weight or slight reduction, reduce sets by 1, lower RPE 1-2
     const reasons: Record<DeloadType, string> = {
@@ -112,12 +198,12 @@ export class TrainingEngine {
     };
     switch (type) {
       case 'volume':
-        return { action: 'DELOAD', weight, reps: `${repMin}-${repMax}`, sets: Math.max(2, sets - 1), deloadType: type, reason: reasons[type] };
+        return { action: 'DELOAD', weight, reps, sets: Math.max(2, sets - 1), deloadType: type, reason: reasons[type] };
       case 'intensity':
-        return { action: 'DELOAD', weight: Math.round(weight * 0.92 * 10) / 10, reps: `${repMin}-${repMax}`, sets, deloadType: type, reason: reasons[type] };
+        return { action: 'DELOAD', weight: Math.round(weight * 0.92 * 10) / 10, reps, sets, deloadType: type, reason: reasons[type] };
       case 'full':
       default:
-        return { action: 'DELOAD', weight: Math.round(weight * 0.9 * 10) / 10, reps: `${repMin}-${repMax}`, sets: Math.max(2, sets - 1), deloadType: type, reason: reasons[type] };
+        return { action: 'DELOAD', weight: Math.round(weight * 0.9 * 10) / 10, reps, sets: Math.max(2, sets - 1), deloadType: type, reason: reasons[type] };
     }
   }
 
@@ -193,8 +279,7 @@ export class TrainingEngine {
       const vals = bpRpe[bp];
       if (vals.length === 0) { fatigue[bp] = 0; continue; }
       const avgRpe = vals.reduce((a, b) => a + b, 0) / vals.length;
-      const frequencyFactor = Math.min(vals.length / 20, 1.5);
-      fatigue[bp] = Math.round(Math.min(10, (avgRpe / 10) * 7 + frequencyFactor * 3) * 10) / 10;
+      fatigue[bp] = fatigueFromSets(avgRpe, vals.length);
     }
     return fatigue;
   }
@@ -213,37 +298,77 @@ export class TrainingEngine {
         }
       }
     }
-    const avgRpe = rpeCount > 0 ? totalRpe / rpeCount : 5;
-    const frequencyFactor = Math.min(relevant.length / 5, 1.5);
-    return Math.round(Math.min(10, Math.max(0, (avgRpe / 10) * 7 + frequencyFactor * 3)) * 10) / 10;
+    // No RPE logged at all -> assume a moderate baseline rather than punishing.
+    const avgRpe = rpeCount > 0 ? totalRpe / rpeCount : RPE_BASELINE;
+    return fatigueFrom(avgRpe, relevant.length);
   }
 
   /**
    * Build ExerciseHistory from the most recent session containing the named exercise.
-   * Returns per-set reps array for rep-range-aware progression.
+   *
+   * Only the *working* sets (those at the heaviest weight used) feed the reps
+   * array and the base weight. Taking sets[0] meant a ramp-up set set the base
+   * weight, and counting warm-up reps meant "all sets hit the top of the range"
+   * was almost never true.
    */
   getLastExerciseHistory(
     exerciseName: string,
     sessions: WorkoutSession[],
     fatigueScore = 0
   ): ExerciseHistory | null {
-    for (const session of sessions) {
+    // "Most recent" must be by timestamp, not array position. Callers pass
+    // WorkoutData.sessions straight from storage, whose order isn't guaranteed
+    // to be newest-first — so the previous `for (const session of sessions)`
+    // could read an OLD session as "last" and base the whole weight/rep
+    // recommendation on stale data. Sort a copy, newest first, before scanning.
+    const ordered = [...sessions].sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+    for (const session of ordered) {
       const ex = session.exercises.find(
         e => e.name.toLowerCase() === exerciseName.toLowerCase()
       );
       if (ex && ex.sets.length > 0) {
-        const rpeVals = ex.sets.filter(s => s.rpe != null && s.rpe > 0).map(s => s.rpe!);
-        const avgRpe = rpeVals.length > 0 ? rpeVals.reduce((a, b) => a + b, 0) / rpeVals.length : 0;
+        const logged = ex.sets.filter(s => s.weight > 0 && s.reps > 0);
+        if (logged.length === 0) continue;
+        const workWeight = Math.max(...logged.map(s => s.weight));
+        const workingSets = logged.filter(s => s.weight === workWeight);
+
+        const rpeVals = workingSets.filter(s => s.rpe != null && s.rpe > 0).map(s => s.rpe!);
+        // null, not 0 — "no RPE logged" must not read as "effortless".
+        const avgRpe = rpeVals.length > 0
+          ? Math.round((rpeVals.reduce((a, b) => a + b, 0) / rpeVals.length) * 10) / 10
+          : null;
+
         return {
-          weight: ex.sets[0].weight,
-          reps: ex.sets.map(s => s.reps),
-          avgRpe: Math.round(avgRpe * 10) / 10,
+          weight: workWeight,
+          reps: workingSets.map(s => s.reps),
+          avgRpe,
           sets: ex.sets.length,
           fatigueScore,
         };
       }
     }
     return null;
+  }
+
+  /**
+   * Rebuild every exercise PR (best e1RM) from the full session history.
+   *
+   * PRs are fully derivable from sessions, so this doubles as a repair for
+   * records written by older builds that stored session *volume* in the same
+   * field — a volume number (e.g. 4000) sits so far above any real e1RM that
+   * `bestE1RM > storedPR` could never be true again, freezing the PR forever.
+   */
+  recomputePRsFromSessions(sessions: WorkoutSession[]): Record<string, number> {
+    const prs: Record<string, number> = {};
+    for (const session of sessions) {
+      for (const ex of session.exercises) {
+        const best = this.getBestE1RM(ex.sets);
+        if (best <= 0) continue;
+        const key = ex.name.toLowerCase();
+        if (best > (prs[key] || 0)) prs[key] = best;
+      }
+    }
+    return prs;
   }
 
   // ===== Helper =====
