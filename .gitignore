@@ -50,3 +50,9 @@ android/capacitor-cordova-android-plugins/build
 legacy-export/
 firestore-dump.json
 .env.local
+
+# Alternate build output
+dist-new/
+
+# FUSE temp files
+.fuse_hidden*
