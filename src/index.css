@@ -1,0 +1,149 @@
+@import "tailwindcss";
+
+/*
+  Visual language: pink/blue halftone sky, grey "system window" panels with a black
+  title bar, monospace UI text, huge tight display headings, black-on-white controls.
+  Everything is static CSS (no animation, no webfonts) so it stays light on a phone.
+*/
+:root {
+  --bg: #ffffff;
+  --surface: #dcdcdc;
+  --surface-2: #f6f6f6;
+  --line: #9a9a9a;
+  --ink: #111111;
+  --text: #111111;
+  --muted: #5a5a5a;
+  --accent: #111111;
+  --on-accent: #ffffff;
+  --good: #0b7a3b;
+  --warn: #a35a00;
+  --bad: #c2142b;
+  /* Android edge-to-edge status bar; main.tsx sets --safe-top-extra when running as the native app. */
+  --safe-top-extra: 0px;
+  --font-mono: "SF Mono", "JetBrains Mono", ui-monospace, Menlo, Consolas, "Noto Sans Mono CJK TC", "Microsoft JhengHei", monospace;
+  --font-display: "Helvetica Neue", Helvetica, Arial, "Noto Sans TC", "PingFang TC", "Microsoft JhengHei", sans-serif;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 14px;
+  -webkit-tap-highlight-color: transparent;
+  overscroll-behavior: none;
+}
+
+/* Pink/blue cloud sky that fades to white, fixed behind the app. */
+body::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: -2;
+  background:
+    radial-gradient(60% 34% at 6% 8%, #ff49ef 0%, rgba(255, 73, 239, 0) 72%),
+    radial-gradient(52% 32% at 98% 6%, #ff49ef 0%, rgba(255, 73, 239, 0) 72%),
+    radial-gradient(42% 26% at 52% 2%, #bfe2ff 0%, rgba(191, 226, 255, 0) 78%),
+    radial-gradient(34% 22% at 78% 30%, #ffc2f8 0%, rgba(255, 194, 248, 0) 72%),
+    radial-gradient(30% 20% at 18% 34%, #cfe9ff 0%, rgba(207, 233, 255, 0) 72%),
+    #ffffff;
+}
+
+/* Halftone dot texture, strongest at the top. */
+body::after {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background: radial-gradient(rgba(0, 0, 0, 0.18) 0.7px, transparent 0.9px) 0 0 / 4px 4px;
+  -webkit-mask-image: linear-gradient(#000, transparent 55%);
+  mask-image: linear-gradient(#000, transparent 55%);
+}
+
+.display {
+  font-family: var(--font-display);
+  font-weight: 800;
+  letter-spacing: -0.05em;
+  line-height: 0.92;
+}
+
+.pt-safe {
+  padding-top: max(env(safe-area-inset-top, 0px), var(--safe-top-extra));
+}
+
+.pb-safe {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+/* Square everything (utilities below are overridden on purpose). */
+.rounded-full,
+.rounded-lg,
+.rounded-xl,
+.rounded-2xl,
+.rounded-3xl,
+.rounded-t-3xl {
+  border-radius: 0;
+}
+
+/* Grey system window: dark outer border + light inner border. */
+.window {
+  border: 1px solid var(--ink);
+  background: var(--surface);
+  box-shadow: inset 0 0 0 2px #f2f2f2;
+}
+
+/* A section title that is the first child of a window becomes its black title bar. */
+.win-title {
+  font-family: var(--font-mono);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.window > .win-title:first-child {
+  margin: -1rem -1rem 0.75rem;
+  padding: 3px 10px;
+  background: var(--ink);
+  color: #fff;
+}
+.window > .win-title:first-child h2 {
+  color: #fff;
+}
+
+/* White label chip with a hairline border, like the top-bar labels. */
+.chip {
+  border: 1px solid var(--ink);
+  background: #fff;
+  color: var(--ink);
+}
+.chip[aria-pressed="true"],
+.chip[data-active="true"] {
+  background: var(--ink);
+  color: #fff;
+}
+
+input,
+select,
+textarea,
+button {
+  font: inherit;
+}
+
+/* Hide number-input spinners: they eat width on phones. */
+input[type="number"]::-webkit-outer-spin-button,
+input[type="number"]::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+input[type="number"] {
+  -moz-appearance: textfield;
+}
+
+::placeholder {
+  color: #8a8a8a;
+}

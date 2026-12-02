@@ -45,3 +45,8 @@ android/capacitor-cordova-android-plugins/build
 *.sw?
 .firebase
 .firebaserc
+
+# Personal data exports
+legacy-export/
+firestore-dump.json
+.env.local
